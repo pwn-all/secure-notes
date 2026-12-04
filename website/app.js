@@ -899,6 +899,9 @@ async function pingApi(url) {
 
     if (!response.ok) throw new Error('server error ' + response.status);
     if (seq !== apiCheckSeq || base !== apiBase()) return false;
+    if (apiPubKeyB64 && body?.max_plaintext_bytes !== undefined && body.max_blob_bytes !== undefined) {
+      applyServerLimits(body);
+    }
     updateServerInfo(body);
     if (!apiPubKeyB64 && normalizePubkeyB64(body?.pubkey)) {
       const pageApi = pageDefaultApi();
@@ -940,16 +943,20 @@ function validatePowScheme(pow) {
   return { alg: POW_ALG, bits, rounds, params: { m_kib: mKib, t: tCost, p: lanes, tag_bytes: tagBytes, nonce_bytes: nonceBytes } };
 }
 
-function applyServerLimits(limits) {
-  if (!limits || typeof limits !== 'object') throw new Error('missing server limits');
-  const textLimit = limits.max_plaintext_bytes;
-  const blobLimit = limits.max_blob_bytes;
-  const fileLimit = limits.max_file_bytes === undefined ? 0 : limits.max_file_bytes;
-  if (!Number.isInteger(textLimit) || textLimit < 1 || textLimit > 1024 * 1024) throw new Error('invalid plaintext limit');
+function validateBlobLimit(blobLimit) {
   if (!Number.isInteger(blobLimit) || blobLimit < b64urlEncodedLen(AES_GCM_IV_BYTES + AES_GCM_TAG_BYTES) ||
       blobLimit > ABSOLUTE_MAX_BLOB_BYTES) {
     throw new Error('invalid encrypted blob limit');
   }
+  return blobLimit;
+}
+
+function applyServerLimits(limits) {
+  if (!limits || typeof limits !== 'object') throw new Error('missing server limits');
+  const textLimit = limits.max_plaintext_bytes;
+  const blobLimit = validateBlobLimit(limits.max_blob_bytes);
+  const fileLimit = limits.max_file_bytes === undefined ? 0 : limits.max_file_bytes;
+  if (!Number.isInteger(textLimit) || textLimit < 1 || textLimit > 1024 * 1024) throw new Error('invalid plaintext limit');
   if (!Number.isInteger(fileLimit) || fileLimit < 0 || fileLimit > MAX_FILE_BYTES_CAP) throw new Error('invalid file limit');
   const blobPlaintext = Math.floor(blobLimit * 3 / 4) - AES_GCM_IV_BYTES - AES_GCM_TAG_BYTES;
   maxPlaintextBytes = Math.max(1, Math.min(textLimit, DEFAULT_MAX_PLAINTEXT_BYTES, blobPlaintext));
@@ -958,6 +965,7 @@ function applyServerLimits(limits) {
     ? Math.max(0, Math.min(fileLimit, blobPlaintext - FILE_ENVELOPE_OVERHEAD_BYTES - maxPlaintextBytes))
     : 0;
   updateComposerLimits();
+  return blobLimit;
 }
 
 async function getPowInit(scope) {
@@ -993,8 +1001,10 @@ async function getPowInit(scope) {
     if (!Number.isInteger(expiresAt) || expiresAt <= nowSec || expiresAt > nowSec + 86400) {
       throw new Error('invalid expires_at');
     }
-    applyServerLimits(body.limits);
-    const entry = { challenge, alg, bits, rounds, params, expiresAt };
+    const blobLimit = scope === 'create'
+      ? applyServerLimits(body.limits)
+      : validateBlobLimit(body.limits?.max_blob_bytes);
+    const entry = { challenge, alg, bits, rounds, params, expiresAt, blobLimit };
     if (powContextVersion !== version || apiBase() !== base) {
       throw new Error('PoW initialization was invalidated');
     }
@@ -1219,7 +1229,7 @@ async function encrypt(text, files = []) {
 
 // Returns { text, files: [{ name, type, size, data }] }.
 async function decrypt(blobB64, keyB64) {
-  if (typeof blobB64 !== 'string' || blobB64.length > Math.max(maxBlobBytes, DEFAULT_MAX_BLOB_BYTES)) throw new Error('blob too large');
+  if (typeof blobB64 !== 'string' || blobB64.length > ABSOLUTE_MAX_BLOB_BYTES) throw new Error('blob too large');
   if (typeof keyB64 !== 'string' || !KEY_RE.test(keyB64)) throw new Error('invalid key format');
   const blobBytes = fromb64u(blobB64, null, 'blob');
   if (blobBytes.length < AES_GCM_IV_BYTES + AES_GCM_TAG_BYTES) throw new Error('invalid blob length');
@@ -2114,10 +2124,6 @@ function addFiles(fileList) {
 function updateComposerLimits() {
   const attachBtn = $('attachBtn');
   if (attachBtn) attachBtn.hidden = maxFileBytes <= 0;
-  if (maxFileBytes <= 0 && attachments.length) {
-    attachments = [];
-    renderAttachments();
-  }
   updateDropZoneText();
   updateCharMeter();
   updateSendAvailability();
@@ -2393,6 +2399,15 @@ async function submitComposer(event) {
     addBotNotice('ERR_TEXT_TOO_LARGE', { size: formatBytes(bytes), limit: formatBytes(maxPlaintextBytes) }, 'error');
     return;
   }
+  if (files.length && maxFileBytes <= 0) {
+    addBotNotice('ERR_FILES_DISABLED', null, 'warn');
+    return;
+  }
+  const fileBytes = files.reduce((total, file) => total + file.size, 0);
+  if (fileBytes > maxFileBytes) {
+    addBotNotice('ERR_FILES_TOO_LARGE', { size: formatBytes(fileBytes), limit: formatBytes(maxFileBytes) }, 'warn');
+    return;
+  }
   clearComposer();
   await sendNote({ text, files });
 }
@@ -2649,6 +2664,7 @@ async function revealNote() {
   g.typing.setStatus('STATUS_OPENING');
 
   try {
+    const readLimit = Math.max(init.blobLimit, DEFAULT_MAX_BLOB_BYTES);
     const { response, body } = await fetchJson(
       apiEndpoint('/api/v1/notes/' + encodeURIComponent(nid) + '/view', base),
       {
@@ -2662,9 +2678,9 @@ async function revealNote() {
           nonce,
           view_token: await viewTokenFromKey(key),
         }),
-        maxResponseBytes: Math.max(maxBlobBytes, DEFAULT_MAX_BLOB_BYTES) + 4096,
+        maxResponseBytes: readLimit + 4096,
       },
-      uploadTimeoutMs(maxBlobBytes)
+      uploadTimeoutMs(readLimit)
     );
 
     if (!isCurrent()) return;

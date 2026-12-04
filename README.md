@@ -200,6 +200,7 @@ The defaults support startup when the default TLS files exist. Production should
 | `PUBLIC_HOST` | (from `Host` header) | Hostname used in HTTP→HTTPS redirects; inferred from the request `Host` header if not set |
 | `TLS_CERT_PATH` | `/etc/letsencrypt/live/localhost/fullchain.pem` | TLS certificate chain |
 | `TLS_KEY_PATH` | `/etc/letsencrypt/live/localhost/privkey.pem` | TLS private key |
+| `RUNTIME_CONFIG_PATH` | (unset) | Optional JSON settings file read at startup and on Unix `SIGHUP` |
 | `CHALLENGE_TTL_SECS` | `150` | PoW challenge lifetime |
 | `POW_BITS_CREATE` | `4` | Base difficulty for note creation, in leading zero bits per Argon2id solution, 1–12 (alias: `POW_BITS`) |
 | `POW_BITS_CREATE_MAX` | `7` | Max creation difficulty under load, up to 12 (alias: `POW_BITS_MAX`) |
@@ -231,6 +232,31 @@ The defaults support startup when the default TLS files exist. Production should
 | `RATE_VIEW_PER_MIN` | `60` | Note reading rate limit per IP |
 
 `POW_ALG` no longer exists as a switch: the server refuses to start if it is set to anything but `argon2id`, and if any `POW_BITS*` value exceeds 12 (an old SHA-256 difficulty such as 17 would mean hours of Argon2id work per note).
+
+### Reloading PoW and note size limits
+
+Set `RUNTIME_CONFIG_PATH` at startup to a JSON file readable by the service user. Start with `{}` to use the startup environment settings. To change the settings, write a replacement file in the same directory, rename it over the original, then send `SIGHUP` to the SecNote process. In Docker, mount the directory containing the file so the container sees the replacement, then run `docker kill --signal=HUP secnote`.
+
+```json
+{
+  "pow_bits_create": 3,
+  "pow_bits_create_max": 7,
+  "pow_rounds_create": 3,
+  "pow_bits_view": 2,
+  "pow_bits_view_max": 5,
+  "pow_rounds_view": 2,
+  "pow_argon2_m_kib": 4096,
+  "pow_argon2_t": 1,
+  "max_plaintext_bytes": 32768,
+  "max_blob_bytes": 49152,
+  "max_file_bytes": 5242880,
+  "max_note_storage_bytes": 67108864
+}
+```
+
+All shown fields are optional and use the ranges in the table above. Omitted fields use the startup environment, so `{}` restores those values. Invalid files prevent startup or leave the active settings in place on reload. Check the log for `Runtime settings reloaded without restarting the server`. The same signal also triggers the existing TLS reload.
+
+New challenges use the updated PoW settings. Issued challenges remain valid with their original parameters until spent or expired. Per-note upload limits apply from the start of each upload request. The total storage budget is checked when storing a new note. Lowering it can block new writes until existing notes are read or expire, and stored notes retain their original lifetime and remain readable after an upload limit is reduced.
 
 **File uploads and memory.** Notes live in RAM, so `MAX_FILE_BYTES` is a memory decision. `MAX_NOTE_STORAGE_BYTES` caps the stored total (the server warns at startup if it is smaller than one maximum-size note). Request handling buffers each body and signed response, so peak transient memory is roughly `MAX_CONCURRENT_API_REQUESTS × 3 × max_blob_bytes` on top of stored notes — about 17 GiB for 64 requests at the 64 MiB maximum. Lower `MAX_CONCURRENT_API_REQUESTS` or the file limit accordingly, and remember that with memory pinned (`--ulimit memlock=-1:-1`) none of it can be swapped out.
 
@@ -310,7 +336,7 @@ Returns a proof-of-work challenge, encryption parameters, and server limits.
 
 `nonce` is `rounds × 8` bytes: each 8-byte chunk must be a distinct solution with `bits` leading zero bits in `Argon2id(P = chunk, S = SHA-256("secnote-pow-argon2id-v1" ‖ challenge ‖ payload_hash), m = m_kib, t, p = 1, T = 32)`. The create payload hash is `SHA-256(ttl_be64 ‖ blob)`; reading uses `SHA-256("view:" ‖ nid)`. `alg` is always `argon2id-leading-zero-bits`; a client must reject anything else.
 
-`limits.max_plaintext_bytes` is the text limit. `limits.max_file_bytes` is `0` when file uploads are disabled; otherwise it is the total attachment budget and `max_blob_bytes` grows to fit it. Files travel inside the encrypted blob: the official client encrypts the envelope `00 53 4E 46 01` ‖ `u32_be(header_len)` ‖ header JSON `{"v":1,"text":<text bytes>,"files":[{"name","type","size"}]}` ‖ text ‖ file bytes, with 16384 bytes reserved for magic, length and header. Text-only notes remain raw UTF-8. The server never parses either form.
+`limits.max_plaintext_bytes` is the text limit. `limits.max_file_bytes` is `0` when file uploads are disabled; otherwise it is the total attachment budget and `max_blob_bytes` grows to fit it. For `scope=create`, `max_blob_bytes` is the upload limit. For `scope=view`, it also covers notes accepted with a higher upload limit earlier in the process lifetime. Files travel inside the encrypted blob: the official client encrypts the envelope `00 53 4E 46 01` ‖ `u32_be(header_len)` ‖ header JSON `{"v":1,"text":<text bytes>,"files":[{"name","type","size"}]}` ‖ text ‖ file bytes, with 16384 bytes reserved for magic, length and header. Text-only notes remain raw UTF-8. The server never parses either form.
 
 ### `POST /api/v1/notes`
 
@@ -344,7 +370,8 @@ Gone/expired: `410` with `{ "ok": false, "error": { "code": "gone", "message": "
 
 ```json
 {
-  "ok": true, "notes": 42, "ram_usage": "2 mb", "pubkey": "<base64url>", "max_file_bytes": 0,
+  "ok": true, "notes": 42, "ram_usage": "2 mb", "pubkey": "<base64url>",
+  "max_plaintext_bytes": 32768, "max_blob_bytes": 49152, "max_file_bytes": 0,
   "passport": {
     "version": "0.1.0", "started_at": 1762560000, "uptime_secs": 86400,
     "binary_sha256": "<hex>",
@@ -354,7 +381,7 @@ Gone/expired: `410` with `{ "ok": false, "error": { "code": "gone", "message": "
 }
 ```
 
-Anonymous aggregate, the server's Ed25519 public key, the file attachment budget, and the instance passport (omitted with `PUBLISH_PASSPORT=0`). The client fetches this endpoint on first connect to obtain the key for signature verification (see [Public key trust model](#public-key-trust-model) above). The passport is self-reported by the process: the signature shows it was not altered in transit, not that the operator runs an unmodified binary — see [docs/ram-only.md](docs/ram-only.md).
+Anonymous aggregate, the server's Ed25519 public key, the current upload limits, and the instance passport (omitted with `PUBLISH_PASSPORT=0`). The client fetches this endpoint on first connect to obtain the key for signature verification (see [Public key trust model](#public-key-trust-model) above) and refreshes upload limits with its regular server status checks. The passport is self-reported by the process: the signature shows it was not altered in transit, not that the operator runs an unmodified binary — see [docs/ram-only.md](docs/ram-only.md).
 
 ## Frontend
 

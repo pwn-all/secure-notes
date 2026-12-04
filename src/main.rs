@@ -1,4 +1,4 @@
-use std::{env, io, net::IpAddr, net::SocketAddr, time::Duration};
+use std::{env, io, net::IpAddr, net::SocketAddr, path::PathBuf, time::Duration};
 
 use axum::{
     Router,
@@ -57,6 +57,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message).into());
     }
     let config = AppConfig::from_env();
+    let settings_path = env::var_os("RUNTIME_CONFIG_PATH").map(PathBuf::from);
+    let signing_key = load_or_generate_signing_key()?;
+    let state = AppState::with_passport(config, Some(signing_key), passport);
+    if let Some(path) = &settings_path {
+        load_runtime_settings(state.clone(), path.clone()).await?;
+    }
+    let config = state.active_config();
     info!(
         bits_create = config.pow_bits_create,
         bits_create_max = config.pow_bits_create_max,
@@ -107,14 +114,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let https_port = https_addr.port();
     let tls_config = RustlsConfig::from_pem_file(&tls_cert_path, &tls_key_path).await?;
     #[cfg(unix)]
-    let _tls_reload_handle =
-        spawn_tls_reload_task(tls_config.clone(), tls_cert_path, tls_key_path)?;
+    let _reload_handle = spawn_reload_task(
+        tls_config.clone(),
+        tls_cert_path,
+        tls_key_path,
+        state.clone(),
+        settings_path,
+    )?;
 
-    let signing_key = load_or_generate_signing_key()?;
-    let state = AppState::with_passport(config, Some(signing_key), passport);
     let _cleanup_handle = spawn_cleanup_task(state.clone());
 
     let app = build_router(state);
+
     let redirect_app = Router::new()
         .fallback(redirect_http_to_https)
         .with_state(RedirectState {
@@ -165,11 +176,22 @@ fn configure_http(builder: &mut HttpBuilder<TokioExecutor>) {
         .keep_alive_timeout(Duration::from_secs(10));
 }
 
+async fn load_runtime_settings(state: AppState, path: PathBuf) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        state
+            .reload_settings(&path)
+            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+    })
+    .await?
+}
+
 #[cfg(unix)]
-fn spawn_tls_reload_task(
+fn spawn_reload_task(
     config: RustlsConfig,
     cert_path: String,
     key_path: String,
+    state: AppState,
+    settings_path: Option<PathBuf>,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
     let mut hangup = signal::unix::signal(signal::unix::SignalKind::hangup())?;
     Ok(tokio::spawn(async move {
@@ -180,6 +202,14 @@ fn spawn_tls_reload_task(
                     error_kind = ?error.kind(),
                     "TLS certificate reload failed; keeping previous TLS configuration"
                 ),
+            }
+            if let Some(path) = &settings_path {
+                match load_runtime_settings(state.clone(), path.clone()).await {
+                    Ok(()) => info!("Runtime settings reloaded without restarting the server"),
+                    Err(error) => {
+                        warn!(%error, "Runtime settings reload failed; keeping previous settings")
+                    }
+                }
             }
         }
     }))

@@ -1,6 +1,6 @@
 // Every path is relative to this script, so the offline shell works at a site root (/) and under a
 // path such as /notes/ alike. The registration scope is the directory this script is served from.
-const CACHE = 'secnote-v6';
+const CACHE = 'secnote-v7';
 const BASE = new URL('./', self.location.href).href;
 const at = path => new URL(path, BASE).href;
 const SHELL = ['./', 'app-config.js', 'app.js', 'styles.css', 'pow-worker.js', 'argon2.js', 'qrcode.min.js', 'logo.svg', 'manifest.json'].map(at);

@@ -8,6 +8,6 @@
     "requestHash": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
   },
   "status": 200,
-  "body": "{\"ok\":true,\"notes\":0,\"ram_usage\":\"0 mb\",\"pubkey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"max_file_bytes\":0}",
-  "signature": "UMSA2EWSWjIrF2k3lFTTOWvBKuqVOfK-L1oDGD1rsQaWvC3uTd-t-HISvFp3woX-y_J0oduZEkY0bnAwn95YCg"
+  "body": "{\"ok\":true,\"notes\":0,\"ram_usage\":\"0 mb\",\"pubkey\":\"6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw\",\"max_plaintext_bytes\":32768,\"max_blob_bytes\":49152,\"max_file_bytes\":0}",
+  "signature": "ZZliJqy1I333_W5jRjn7VIbI7xmLjhmnA7gewFlMnfn7tWiI_8PLCGQurjvQ0LH2sKarLlfAt_TPEEpgnerSDA"
 }

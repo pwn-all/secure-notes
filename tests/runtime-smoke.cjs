@@ -8,7 +8,7 @@ const net = require('node:net');
 const tls = require('node:tls');
 const { once } = require('node:events');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { mkdtempSync, readFileSync, writeFileSync, rmSync } = require('node:fs');
+const { mkdtempSync, readFileSync, writeFileSync, renameSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { resolve, join } = require('node:path');
 const { createHash, randomBytes, createPublicKey, verify, webcrypto } = require('node:crypto');
@@ -74,6 +74,8 @@ async function main() {
   let child, logs = '';
   try {
     const initial = certificate(directory, 'initial');
+    const settingsPath = join(directory, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({ pow_rounds_create: 3 }));
     const httpsPort = await unusedPort(), httpPort = await unusedPort();
     let ca = readFileSync(initial.cert);
     const fixture = require('./fixtures/signed-response.json');
@@ -96,7 +98,8 @@ async function main() {
       PUBLIC_HOST: 'localhost', TLS_CERT_PATH: initial.cert, TLS_KEY_PATH: initial.key,
       SIGNING_KEY: fixture.seed, POW_BITS_CREATE: '1', POW_BITS_CREATE_MAX: '1',
       POW_BITS_VIEW: '1', POW_BITS_VIEW_MAX: '1', POW_ARGON2_M_KIB: '256', POW_ARGON2_T: '1',
-      POW_ROUNDS_CREATE: '3', POW_ROUNDS_VIEW: '2', MAX_FILE_BYTES: '200000',
+      POW_ROUNDS_CREATE: '4', POW_ROUNDS_VIEW: '2', MAX_FILE_BYTES: '200000',
+      RUNTIME_CONFIG_PATH: settingsPath,
       RATE_INIT_PER_MIN: '500', RATE_CREATE_PER_MIN: '500', RATE_VIEW_PER_MIN: '500',
       MAX_PLAINTEXT_BYTES: '32768', MAX_BLOB_BYTES: '49152',
       MAX_NOTES: '50000', MAX_NOTE_STORAGE_BYTES: '67108864',
@@ -301,6 +304,109 @@ async function main() {
     assert.equal(rejected.status, 413);
     assert.equal(rejected.body.error.code, 'blob_too_large');
     console.log('PASS: encrypted file envelope within MAX_FILE_BYTES round-trips; larger blob is refused');
+
+    if (process.platform !== 'win32') {
+      async function reload(settings, expectedLog = 'Runtime settings reloaded') {
+        const nextPath = settingsPath + '.next';
+        writeFileSync(nextPath, typeof settings === 'string' ? settings : JSON.stringify(settings));
+        renameSync(nextPath, settingsPath);
+        const logStart = logs.length;
+        process.kill(child.pid, 'SIGHUP');
+        for (let attempt = 0; attempt < 100; attempt++) {
+          if (logs.slice(logStart).includes(expectedLog)) return;
+          await delay(25);
+        }
+        assert.fail('runtime settings status missing: ' + logs.slice(logStart));
+      }
+
+      const getInit = async scope => (await api('/api/v1/init?scope=' + scope)).body;
+      const createWith = (pow, blob) => api('/api/v1/notes', 'POST', {
+        alg: 'aes-256-gcm', ttl, blob, view_token: viewToken,
+        challenge: pow.challenge, nonce: solve(pow, createPayloadHash(ttl, blob)),
+      });
+      const viewWith = (pow, nid) => api('/api/v1/notes/' + nid + '/view', 'POST', {
+        challenge: pow.challenge, nonce: solve(pow, hash(Buffer.from('view:' + nid))), view_token: viewToken,
+      });
+      const oldCreate = (await getInit('create')).pow;
+      const oldView = (await getInit('view')).pow;
+      await reload({ pow_bits_create: 2, pow_bits_create_max: 2, pow_bits_view: 2, pow_bits_view_max: 2,
+        pow_rounds_create: 1, pow_rounds_view: 1, pow_argon2_m_kib: 512, pow_argon2_t: 2,
+        max_file_bytes: 2500000 });
+      const expanded = await getInit('create');
+      const expandedBlobLimit = Math.ceil((12 + 16 + 32768 + 16384 + 2500000) * 4 / 3);
+      assert.deepEqual(expanded.limits, { max_plaintext_bytes: 32768, max_file_bytes: 2500000,
+        max_blob_bytes: expandedBlobLimit, ttls: [43200, 86400] });
+      assert.deepEqual([expanded.pow.bits, expanded.pow.rounds, expanded.pow.params.m_kib, expanded.pow.params.t], [2, 1, 512, 2]);
+      const expandedView = await getInit('view');
+      assert.deepEqual([expandedView.pow.bits, expandedView.pow.rounds], [2, 1]);
+      assert.equal((await api('/info')).body.max_file_bytes, 2500000);
+
+      // The upload exceeds the old middleware cap and the default Axum JSON limit.
+      const largeFile = randomBytes(1600000);
+      const largeEnvelopeHeader = Buffer.from(JSON.stringify({ v: 1, text: 0,
+        files: [{ name: 'large.bin', type: 'application/octet-stream', size: largeFile.length }] }));
+      const largeHeaderLength = Buffer.alloc(4);
+      largeHeaderLength.writeUInt32BE(largeEnvelopeHeader.length);
+      const largeEnvelope = Buffer.concat([Buffer.from([0x00, 0x53, 0x4e, 0x46, 0x01]),
+        largeHeaderLength, largeEnvelopeHeader, largeFile]);
+      const largeIv = randomBytes(12);
+      const largeBlob = b64(Buffer.concat([largeIv, Buffer.from(await webcrypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: largeIv }, key, largeEnvelope))]));
+      assert.ok(largeBlob.length > 2 * 1024 * 1024);
+      const large = await createWith(expanded.pow, largeBlob);
+      assert.equal(large.status, 200, JSON.stringify(large.body));
+
+      const smallBlob = b64(randomBytes(128));
+      const oldProof = await createWith(oldCreate, smallBlob);
+      assert.equal(oldProof.status, 200, JSON.stringify(oldProof.body));
+      assert.equal((await viewWith(oldView, oldProof.body.nid)).body.blob, smallBlob);
+
+      const reduced = { pow_bits_create: 1, pow_rounds_create: 1, pow_rounds_view: 1,
+        max_file_bytes: 0, max_plaintext_bytes: 128, max_blob_bytes: 512, max_note_storage_bytes: 1 };
+      await reload(reduced);
+      await reload('{', 'Runtime settings reload failed');
+      await reload({ ...reduced, pow_rounds_create: 5, max_file_bytes: 67108865 }, 'Runtime settings reload failed');
+      await reload({ ...reduced, pow_bits_view: 3 }, 'Runtime settings reload failed');
+      const current = await getInit('create');
+      assert.equal(current.pow.bits, 1);
+      assert.equal(current.pow.rounds, 1);
+      assert.deepEqual(current.limits, { max_plaintext_bytes: 128, max_file_bytes: 0,
+        max_blob_bytes: 512, ttls: [43200, 86400] });
+      const afterReload = (await api('/info')).body;
+      assert.equal(afterReload.passport.started_at, passport.started_at);
+      assert.equal(afterReload.pubkey, info.pubkey);
+      assert.equal(afterReload.max_file_bytes, 0);
+      assert.equal(afterReload.max_plaintext_bytes, 128);
+      assert.equal(afterReload.max_blob_bytes, 512);
+      assert.equal(afterReload.notes, 1);
+      assert.equal((await createWith((await getInit('create')).pow, b64(randomBytes(180)))).body.error.code,
+        'plaintext_too_large');
+      assert.equal((await createWith((await getInit('create')).pow, b64(randomBytes(500)))).body.error.code,
+        'blob_too_large');
+      const overBodyLimit = await request('/api/v1/notes', 'POST', { blob: 'A'.repeat(3000) });
+      assert.equal(overBodyLimit.status, 413);
+      assert.equal(JSON.parse(overBodyLimit.bytes).error.code, 'body_too_large');
+      const full = await createWith((await getInit('create')).pow, smallBlob);
+      assert.equal(full.status, 503);
+      assert.equal((await api('/info')).body.notes, 1);
+
+      const readInit = await getInit('view');
+      assert.equal(readInit.limits.max_blob_bytes, largeBlob.length);
+      const readLarge = await viewWith(readInit.pow, large.body.nid);
+      assert.equal(readLarge.status, 200);
+      const recoveredLarge = Buffer.from(readLarge.body.blob, 'base64url');
+      assert.deepEqual(Buffer.from(await webcrypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: recoveredLarge.subarray(0, 12) }, key, recoveredLarge.subarray(12))), largeEnvelope);
+      assert.equal((await viewWith((await getInit('view')).pow, large.body.nid)).status, 410);
+      assert.equal((await api('/info')).body.notes, 0);
+
+      await reload({});
+      const restored = await getInit('create');
+      assert.equal(restored.pow.rounds, 4);
+      assert.equal(restored.limits.max_file_bytes, 200000);
+      assert.equal((await createWith(restored.pow, smallBlob)).status, 200);
+      console.log('PASS: live PoW and size reload preserves issued challenges, signed large notes and burn-on-read');
+    }
 
     const partial = tls.connect({ host: '127.0.0.1', port: httpsPort, ca });
     await once(partial, 'secureConnect');

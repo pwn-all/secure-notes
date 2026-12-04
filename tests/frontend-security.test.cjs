@@ -155,7 +155,7 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
         solvePoW = async () => 'test-nonce';
       },
       mockFetchJson: fn => { fetchJson = fn; },
-      updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
+      pingApi, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
       parseCommand, validatePowScheme, applyServerLimits, addFiles, cleanFileName, decodeNotePlaintext, t,
       limits: () => ({ maxPlaintextBytes, maxBlobBytes, maxFileBytes }),
       attachmentCount: () => attachments.length,
@@ -233,6 +233,29 @@ test('attachments respect the operator switch and the total size limit', () => {
   assert.throws(() => api.applyServerLimits({ max_plaintext_bytes: 32768, max_blob_bytes: 2 ** 30 }), /blob limit/);
   assert.equal(api.cleanFileName('...'), 'file');
   assert.equal(api.cleanFileName('a\u0000b\\c'), 'a_b_c');
+});
+
+test('lowering upload limits preserves draft files and older encrypted attachments', async () => {
+  const { api, element } = frontend();
+  const file = fakeFile('draft.bin', new Uint8Array(100000).fill(42));
+  api.setApiPubKey(fixture.pubkey);
+  let limits = { max_plaintext_bytes: 32768, max_blob_bytes: 200000, max_file_bytes: 100000 };
+  api.mockFetchJson(async () => ({ response: { ok: true }, body: limits }));
+  assert.equal(await api.pingApi('https://notes.example/'), true);
+  assert.equal(element('attachBtn').hidden, false);
+  api.addFiles([file]);
+  element('noteInput').value = 'draft';
+  const oldNote = await api.encrypt('existing note', [file]);
+  limits = { max_plaintext_bytes: 128, max_blob_bytes: 512, max_file_bytes: 0 };
+  assert.equal(await api.pingApi('https://notes.example/'), true);
+  assert.equal(element('attachBtn').hidden, true);
+  await element('composer').handlers.submit({ preventDefault() {} });
+  assert.equal(element('noteInput').value, 'draft');
+  assert.equal(api.attachmentCount(), 1);
+  assert.match(api.chatText(), /does not accept files/);
+  const decrypted = await api.decrypt(oldNote.blob, oldNote.keyB64);
+  assert.equal(decrypted.text, 'existing note');
+  assert.deepEqual(Buffer.from(decrypted.files[0].data), Buffer.alloc(file.size, 42));
 });
 
 test('only bounded Argon2id proof-of-work parameters are accepted (no legacy fallback)', () => {

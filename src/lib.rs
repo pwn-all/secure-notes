@@ -1,9 +1,15 @@
 use std::{
     collections::HashMap,
     env,
+    fs::File,
+    io::{self, Read},
     mem::size_of,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    path::Path as FsPath,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +17,7 @@ pub mod hardening;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, to_bytes},
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header, uri::Authority},
@@ -77,6 +83,9 @@ const JSON_BODY_OVERHEAD_BYTES: usize = 2048;
 /// Minimum response size buffered for signing; grows with the effective blob limit.
 const SIG_BODY_LIMIT_MIN: usize = 512 * 1024;
 const MAX_SUPPORTED_BLOB_BYTES: usize = 48 * 1024;
+const MIN_SUPPORTED_BLOB_BYTES: usize = ((NOTE_NONCE_BYTES + NOTE_TAG_BYTES + 1) * 4).div_ceil(3);
+const MAX_PLAINTEXT_BYTES: usize = 32768;
+const SETTINGS_FILE_MAX_BYTES: u64 = 16 * 1024;
 const REQUEST_ID_HEADER: &str = "x-secnote-request-id";
 const SIGNATURE_V2_HEADER: &str = "x-secnote-sig-v2";
 const DEFAULT_MAX_ACTIVE_CHALLENGES: usize = 10_000;
@@ -174,11 +183,10 @@ impl AppConfig {
             )
             .clamp(1, POW_VERIFY_CONCURRENCY_MAX),
             publish_passport: parse_env_bool("PUBLISH_PASSPORT", true),
-            max_plaintext_bytes: parse_env_usize("MAX_PLAINTEXT_BYTES", 32768).clamp(1, 32768),
-            max_blob_bytes: parse_env_usize("MAX_BLOB_BYTES", MAX_SUPPORTED_BLOB_BYTES).clamp(
-                ((NOTE_NONCE_BYTES + NOTE_TAG_BYTES + 1) * 4).div_ceil(3),
-                MAX_SUPPORTED_BLOB_BYTES,
-            ),
+            max_plaintext_bytes: parse_env_usize("MAX_PLAINTEXT_BYTES", MAX_PLAINTEXT_BYTES)
+                .clamp(1, MAX_PLAINTEXT_BYTES),
+            max_blob_bytes: parse_env_usize("MAX_BLOB_BYTES", MAX_SUPPORTED_BLOB_BYTES)
+                .clamp(MIN_SUPPORTED_BLOB_BYTES, MAX_SUPPORTED_BLOB_BYTES),
             max_file_bytes: parse_env_usize("MAX_FILE_BYTES", 0).min(MAX_FILE_BYTES_LIMIT),
             upload_timeout_secs: parse_env_u64("UPLOAD_TIMEOUT_SECS", DEFAULT_UPLOAD_TIMEOUT_SECS)
                 .clamp(BASE_REQUEST_TIMEOUT_SECS, UPLOAD_TIMEOUT_SECS_MAX),
@@ -250,6 +258,73 @@ impl AppConfig {
         } else {
             Duration::from_secs(self.upload_timeout_secs.max(BASE_REQUEST_TIMEOUT_SECS))
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigOverrides {
+    pow_bits_create: Option<u8>,
+    pow_bits_create_max: Option<u8>,
+    pow_bits_view: Option<u8>,
+    pow_bits_view_max: Option<u8>,
+    pow_rounds_create: Option<u8>,
+    pow_rounds_view: Option<u8>,
+    pow_argon2_m_kib: Option<u32>,
+    pow_argon2_t: Option<u32>,
+    max_plaintext_bytes: Option<usize>,
+    max_blob_bytes: Option<usize>,
+    max_file_bytes: Option<usize>,
+    max_note_storage_bytes: Option<usize>,
+}
+
+impl ConfigOverrides {
+    fn apply(self, baseline: &AppConfig) -> io::Result<AppConfig> {
+        let mut config = baseline.clone();
+        // Check every supplied value before publishing a new configuration.
+        macro_rules! apply {
+            ($field:ident, $range:expr) => {
+                if let Some(value) = self.$field {
+                    if !($range).contains(&value) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            concat!(stringify!($field), " is out of range"),
+                        ));
+                    }
+                    config.$field = value;
+                }
+            };
+        }
+        apply!(pow_bits_create, 1..=MAX_POW_BITS);
+        apply!(pow_bits_create_max, config.pow_bits_create..=MAX_POW_BITS);
+        apply!(pow_bits_view, 1..=MAX_POW_BITS);
+        apply!(pow_bits_view_max, config.pow_bits_view..=MAX_POW_BITS);
+        apply!(pow_rounds_create, 1..=MAX_POW_ROUNDS);
+        apply!(pow_rounds_view, 1..=MAX_POW_ROUNDS);
+        apply!(
+            pow_argon2_m_kib,
+            POW_ARGON2_M_KIB_MIN..=POW_ARGON2_M_KIB_MAX
+        );
+        apply!(pow_argon2_t, 1..=POW_ARGON2_T_MAX);
+        apply!(max_plaintext_bytes, 1..=MAX_PLAINTEXT_BYTES);
+        apply!(
+            max_blob_bytes,
+            MIN_SUPPORTED_BLOB_BYTES..=MAX_SUPPORTED_BLOB_BYTES
+        );
+        apply!(max_file_bytes, 0..=MAX_FILE_BYTES_LIMIT);
+        config.max_note_storage_bytes = self
+            .max_note_storage_bytes
+            .unwrap_or(baseline.max_note_storage_bytes);
+
+        if config.pow_bits_create > config.pow_bits_create_max
+            || config.pow_bits_view > config.pow_bits_view_max
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PoW base difficulty exceeds its maximum",
+            ));
+        }
+        Ok(config)
     }
 }
 
@@ -335,11 +410,13 @@ pub struct AppState {
 }
 
 struct StateInner {
-    config: AppConfig,
+    config: Arc<AppConfig>,
+    active_config: RwLock<Arc<AppConfig>>,
     signing_key: Option<SigningKey>,
     passport: InstancePassport,
     challenges: Mutex<HashMap<String, ChallengeEntry>>,
     notes: Mutex<NoteStore>,
+    largest_accepted_blob: AtomicUsize,
     api_permits: Semaphore,
     pow_verify_permits: Semaphore,
     abuse: Mutex<HashMap<String, AbuseEntry>>,
@@ -460,15 +537,18 @@ impl AppState {
         signing_key: Option<SigningKey>,
         passport: InstancePassport,
     ) -> Self {
+        let config = Arc::new(config);
         Self {
             inner: Arc::new(StateInner {
                 api_permits: Semaphore::new(config.max_concurrent_api_requests),
                 pow_verify_permits: Semaphore::new(config.pow_verify_concurrency.max(1)),
+                active_config: RwLock::new(Arc::clone(&config)),
                 config,
                 signing_key,
                 passport,
                 challenges: Mutex::new(HashMap::new()),
                 notes: Mutex::new(NoteStore::default()),
+                largest_accepted_blob: AtomicUsize::new(0),
                 abuse: Mutex::new(HashMap::new()),
                 rate_windows: Mutex::new(HashMap::new()),
             }),
@@ -482,6 +562,28 @@ impl AppState {
     /// The configuration this state was built with.
     pub fn app_config(&self) -> &AppConfig {
         &self.inner.config
+    }
+
+    pub fn active_config(&self) -> Arc<AppConfig> {
+        Arc::clone(&self.inner.active_config.read().unwrap())
+    }
+
+    /// Validate the whole file before replacing the settings used by new API requests.
+    pub fn reload_settings(&self, path: &FsPath) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(SETTINGS_FILE_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > SETTINGS_FILE_MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "settings file exceeds 16 KiB",
+            ));
+        }
+        let overrides: ConfigOverrides = serde_json::from_slice(&bytes)?;
+        let config = overrides.apply(self.app_config())?;
+        *self.inner.active_config.write().unwrap() = Arc::new(config);
+        Ok(())
     }
 
     pub fn pubkey_b64(&self) -> Option<String> {
@@ -666,7 +768,7 @@ impl PowResponse {
 struct LimitsResponse {
     /// UTF-8 text limit per note.
     max_plaintext_bytes: usize,
-    /// Effective encoded blob limit (grows with `max_file_bytes`).
+    /// Upload limit for create, or read limit including older notes for view.
     max_blob_bytes: usize,
     /// Total attached file bytes per note; 0 means uploads are disabled.
     max_file_bytes: usize,
@@ -728,6 +830,8 @@ struct InfoResponse {
     ram_usage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pubkey: Option<String>,
+    max_plaintext_bytes: usize,
+    max_blob_bytes: usize,
     /// Total attached file bytes per note; 0 means uploads are disabled.
     max_file_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -835,9 +939,11 @@ async fn sign_response_middleware(
         .map(|v| v.as_str())
         .unwrap_or("/")
         .to_owned();
-    let (parts, body) = req.into_parts();
-    let body_limit = state.config().max_request_body_bytes();
-    let deadline = state.config().request_timeout();
+    let (mut parts, body) = req.into_parts();
+    let config = state.active_config();
+    let body_limit = config.max_request_body_bytes();
+    let deadline = config.request_timeout();
+    parts.extensions.insert(Arc::clone(&config));
     let request_bytes = match tokio::time::timeout(deadline, to_bytes(body, body_limit)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
@@ -874,7 +980,16 @@ async fn sign_response_middleware(
     };
 
     let (parts, body) = response.into_parts();
-    let response_limit = state.config().signed_response_limit();
+    // A stored note may have been accepted under a larger upload budget.
+    let response_limit =
+        parts
+            .extensions
+            .get::<StoredNoteSize>()
+            .map_or(config.signed_response_limit(), |size| {
+                config
+                    .signed_response_limit()
+                    .max(size.0 + JSON_BODY_OVERHEAD_BYTES)
+            });
     let (mut parts, bytes) = match to_bytes(body, response_limit).await {
         Ok(bytes) => (parts, bytes),
         Err(_) => {
@@ -937,8 +1052,6 @@ fn response_signature_message(
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let max_body_bytes = state.config().max_request_body_bytes();
-
     Router::new()
         .route("/info", get(info_handler))
         .route("/.well-known/api-catalog", get(api_catalog_handler))
@@ -951,7 +1064,8 @@ pub fn build_router(state: AppState) -> Router {
             sign_response_middleware,
         ))
         .with_state(state)
-        .layer(DefaultBodyLimit::max(max_body_bytes))
+        // The signing middleware enforces the request's configured body limit before JSON parsing.
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(
             CorsLayer::new()
@@ -982,7 +1096,10 @@ pub fn spawn_cleanup_task(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
-async fn info_handler(State(state): State<AppState>) -> Json<InfoResponse> {
+async fn info_handler(
+    State(state): State<AppState>,
+    Extension(config): Extension<Arc<AppConfig>>,
+) -> Json<InfoResponse> {
     let snapshot = state.stat_snapshot().await;
     let mb = snapshot.estimated_bytes / (1024 * 1024);
     Json(InfoResponse {
@@ -990,7 +1107,9 @@ async fn info_handler(State(state): State<AppState>) -> Json<InfoResponse> {
         notes: snapshot.notes,
         ram_usage: format!("{mb} mb"),
         pubkey: state.pubkey_b64(),
-        max_file_bytes: state.config().max_file_bytes,
+        max_plaintext_bytes: config.max_plaintext_bytes,
+        max_blob_bytes: config.effective_max_blob_bytes(),
+        max_file_bytes: config.max_file_bytes,
         passport: state
             .config()
             .publish_passport
@@ -1000,6 +1119,7 @@ async fn info_handler(State(state): State<AppState>) -> Json<InfoResponse> {
 
 async fn init_handler(
     State(state): State<AppState>,
+    Extension(config): Extension<Arc<AppConfig>>,
     ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
     Query(query): Query<InitQuery>,
 ) -> Result<Json<InitResponse>, ApiError> {
@@ -1013,14 +1133,14 @@ async fn init_handler(
 
     let (base_bits, bits_max, rounds) = match scope {
         PowScope::Create => (
-            state.config().pow_bits_create,
-            state.config().pow_bits_create_max,
-            state.config().pow_rounds_create,
+            config.pow_bits_create,
+            config.pow_bits_create_max,
+            config.pow_rounds_create,
         ),
         PowScope::View => (
-            state.config().pow_bits_view,
-            state.config().pow_bits_view_max,
-            state.config().pow_rounds_view,
+            config.pow_bits_view,
+            config.pow_bits_view_max,
+            config.pow_rounds_view,
         ),
     };
     let (challenge, spec, expires_at) = {
@@ -1053,8 +1173,8 @@ async fn init_handler(
         let spec = PowSpec {
             bits,
             rounds,
-            m_kib: state.config().pow_argon2_m_kib,
-            t_cost: state.config().pow_argon2_t,
+            m_kib: config.pow_argon2_m_kib,
+            t_cost: config.pow_argon2_t,
         };
 
         let challenge_bytes = random_bytes(CHALLENGE_BYTES);
@@ -1086,9 +1206,15 @@ async fn init_handler(
             tag_bytes: NOTE_TAG_BYTES,
         },
         limits: LimitsResponse {
-            max_plaintext_bytes: state.config().max_plaintext_bytes,
-            max_blob_bytes: state.config().effective_max_blob_bytes(),
-            max_file_bytes: state.config().max_file_bytes,
+            max_plaintext_bytes: config.max_plaintext_bytes,
+            // Existing clients also use this limit to size a view response.
+            max_blob_bytes: match scope {
+                PowScope::Create => config.effective_max_blob_bytes(),
+                PowScope::View => config
+                    .effective_max_blob_bytes()
+                    .max(state.inner.largest_accepted_blob.load(Ordering::Relaxed)),
+            },
+            max_file_bytes: config.max_file_bytes,
             ttls: NOTE_TTLS,
         },
     }))
@@ -1096,6 +1222,7 @@ async fn init_handler(
 
 async fn create_note_handler(
     State(state): State<AppState>,
+    Extension(config): Extension<Arc<AppConfig>>,
     ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<CreateNoteRequest>,
 ) -> Result<Json<CreateNoteResponse>, ApiError> {
@@ -1128,7 +1255,7 @@ async fn create_note_handler(
         ));
     }
 
-    if payload.blob.len() > state.config().effective_max_blob_bytes() {
+    if payload.blob.len() > config.effective_max_blob_bytes() {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "blob_too_large",
@@ -1138,7 +1265,7 @@ async fn create_note_handler(
 
     let blob_size = validate_aes_blob_format(&payload.blob)?;
     let plaintext_size = blob_size.saturating_sub(NOTE_NONCE_BYTES + NOTE_TAG_BYTES);
-    if plaintext_size > state.config().effective_max_plaintext_bytes() {
+    if plaintext_size > config.effective_max_plaintext_bytes() {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "plaintext_too_large",
@@ -1180,15 +1307,15 @@ async fn create_note_handler(
 
     {
         let mut notes = state.inner.notes.lock().await;
-        if notes.entries.len() >= state.config().max_notes
-            || notes.blob_bytes.saturating_add(payload.blob.len())
-                > state.config().max_note_storage_bytes
+        let current = state.inner.active_config.read().unwrap();
+        let storage_limit = current.max_note_storage_bytes;
+        if notes.entries.len() >= config.max_notes
+            || notes.blob_bytes.saturating_add(payload.blob.len()) > storage_limit
         {
             notes.remove_expired(now);
         }
-        if notes.entries.len() >= state.config().max_notes
-            || notes.blob_bytes.saturating_add(payload.blob.len())
-                > state.config().max_note_storage_bytes
+        if notes.entries.len() >= config.max_notes
+            || notes.blob_bytes.saturating_add(payload.blob.len()) > storage_limit
         {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1198,6 +1325,10 @@ async fn create_note_handler(
             .with_retry_after(30));
         }
         notes.blob_bytes += payload.blob.len();
+        state
+            .inner
+            .largest_accepted_blob
+            .fetch_max(payload.blob.len(), Ordering::Relaxed);
         notes.entries.insert(
             nid.clone(),
             NoteEntry {
@@ -1215,12 +1346,15 @@ async fn create_note_handler(
     }))
 }
 
+#[derive(Clone, Copy)]
+struct StoredNoteSize(usize);
+
 async fn view_note_handler(
     State(state): State<AppState>,
     ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
     Path(nid): Path<String>,
     Json(payload): Json<ViewNoteRequest>,
-) -> Result<Json<ViewNoteResponse>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let now = now_ts();
     let client_ip = client_addr.ip();
     let client_key = client_key_from_ip(state.config(), client_ip);
@@ -1294,11 +1428,14 @@ async fn view_note_handler(
     let blob = std::mem::take(&mut note.blob);
     drop(note);
 
-    Ok(Json(ViewNoteResponse {
-        ok: true,
-        blob: SecretString(blob),
-        deleted: true,
-    }))
+    Ok((
+        Extension(StoredNoteSize(blob.len())),
+        Json(ViewNoteResponse {
+            ok: true,
+            blob: SecretString(blob),
+            deleted: true,
+        }),
+    ))
 }
 
 async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
