@@ -425,6 +425,15 @@ The Privacy Policy shown to users will automatically display your domain and `le
 
 ## Tests
 
+Enable the local pre-push checks once per clone. Install Rust's `rustfmt` and `clippy` components, Node.js, and OpenSSL before running the hook.
+
+```bash
+cargo install cargo-audit --version 0.22.2 --locked
+git config --local core.hooksPath .githooks
+```
+
+The hook checks outgoing commits in temporary directories. It first reports available crate versions with `cargo update --dry-run --verbose`, then runs RustSec, formatting, Clippy, build, Rust and JavaScript tests, and an HTTPS smoke test. Available updates are informational. A failed check blocks the push.
+
 ```bash
 cargo test --locked
 node --test tests/*.test.cjs
