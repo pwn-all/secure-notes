@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     env,
     fs::File,
@@ -529,6 +530,18 @@ impl ChallengeEntry {
             .saturating_add(self.scope.body_grace_secs(config))
             > now
     }
+}
+
+/// The oldest challenge of the client that holds the most.
+fn challenge_to_drop(challenges: &HashMap<String, ChallengeEntry>) -> Option<String> {
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for entry in challenges.values() {
+        *held.entry(&entry.client_key).or_default() += 1;
+    }
+    challenges
+        .iter()
+        .max_by_key(|(_, c)| (held[c.client_key.as_str()], Reverse(c.expires_at)))
+        .map(|(challenge, _)| challenge.clone())
 }
 
 /// Stored ciphertext. Overwritten with zeros when it leaves the store (read, expiry,
@@ -1510,14 +1523,6 @@ async fn init_handler(
             challenges.retain(|_, c| c.is_needed(&config, now));
         }
 
-        if challenges.len() >= max {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server_busy",
-                "too many active challenges",
-            )
-            .with_retry_after(5));
-        }
         // Challenges cost nothing to ask for, so a few addresses must not hold the whole table.
         if challenges.len() >= max / 2
             && state.config().rate_limits.init_per_minute > 0
@@ -1533,6 +1538,12 @@ async fn init_handler(
                 "too many unused challenges",
             )
             .with_retry_after(30));
+        }
+        // A few hundred addresses can still fill it. That must not lock out everybody else.
+        if challenges.len() >= max
+            && let Some(challenge) = challenge_to_drop(&challenges)
+        {
+            challenges.remove(&challenge);
         }
 
         // An expired one may still wait for its upload, but says nothing about the load.
@@ -1795,6 +1806,9 @@ async fn view_note_handler(
         ));
     }
 
+    // Before the note is taken: a wait after that could meet the deadline and lose the note.
+    reset_pow_failures(&state, client_key, now).await;
+
     let provided_view_token_hash = sha256_bytes(&view_token_bytes);
 
     let (mut note, delivery) = {
@@ -1817,8 +1831,6 @@ async fn view_note_handler(
             .ok_or_else(|| ApiError::new(StatusCode::GONE, "gone", "note is gone"))?;
         (note, delivery)
     };
-
-    reset_pow_failures(&state, client_key, now).await;
 
     // Move the ciphertext out so the store's copy (and its token hash) is zeroized right here;
     // the response copy is zeroized after serialization by SecretString.
@@ -3120,6 +3132,45 @@ mod tests {
         }
         assert_eq!(init(9).await.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(init(10).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_full_challenge_table_locks_nobody_out() {
+        let mut config = test_config();
+        config.max_active_challenges = 512;
+        let state = AppState::new(config);
+        let app = build_router(state.clone());
+        let init = async |client: [u8; 2]| {
+            let request = Request::builder()
+                .uri("/api/v1/init?scope=view")
+                .extension(ConnectInfo(SocketAddr::from((
+                    [203, 0, client[0], client[1]],
+                    443,
+                ))))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap().status()
+        };
+        // The oldest challenge of all belongs to a visitor who has just this one.
+        assert_eq!(init([113, 1]).await, StatusCode::OK);
+        let mut first = String::new();
+        for (challenge, entry) in state.inner.challenges.lock().await.iter_mut() {
+            entry.expires_at -= 1;
+            first.clone_from(challenge);
+        }
+        for client in 0..128 {
+            for _ in 0..CHALLENGES_PER_CLIENT_MIN {
+                init([114, client]).await;
+            }
+        }
+        assert_eq!(state.inner.challenges.lock().await.len(), 512);
+
+        for client in 0..50 {
+            assert_eq!(init([115, client]).await, StatusCode::OK);
+        }
+        let challenges = state.inner.challenges.lock().await;
+        assert_eq!(challenges.len(), 512);
+        assert!(challenges.contains_key(&first));
     }
 
     #[test]

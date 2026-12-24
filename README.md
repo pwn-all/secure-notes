@@ -222,7 +222,7 @@ Unset and empty variables use the default. The server refuses to start with a va
 | `PUBLISH_PASSPORT` | `1` | Include the instance passport (version, start time, binary SHA-256, hardening flags) in the signed `/info` response; `0` omits it |
 | `MAX_NOTE_STORAGE_BYTES` | `67108864` | Budget for encoded ciphertext in the store and in read responses still being sent (64 MiB); excludes map overhead, TLS, and request buffers. Once the store is half full, a client that holds more than an eighth of it receives 429 until its share fades (within a day) |
 | `MAX_NOTES` | `50000` | Maximum active notes |
-| `MAX_ACTIVE_CHALLENGES` | `10000` | Maximum active PoW challenges. Once the table is half full, a client that holds 1/256 of it unused (39 by default, at least 4) receives 429 for another one |
+| `MAX_ACTIVE_CHALLENGES` | `10000` | Maximum active PoW challenges. Once the table is half full, a client that holds 1/256 of it unused (39 by default, at least 4) receives 429 for another one. Once it is full, a new challenge replaces the oldest one of the client that holds the most |
 | `MAX_TRACKING_ENTRIES` | `100000` | Maximum entries in each anti-abuse tracking map |
 | `MAX_CONCURRENT_API_REQUESTS` | `64` | API requests processed concurrently, clamped to 1–1024; excess requests receive 503. One client may hold an eighth of them (at least one) with unfinished uploads and receives 429 beyond that; all clients together may hold three quarters (at least one), so with two or more reading keeps working while uploads stall |
 | `POW_FAIL_WINDOW_SECS` | `600` | Window for counting PoW failures per client |
