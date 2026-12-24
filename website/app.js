@@ -909,8 +909,6 @@ async function pingApi(url) {
         setApiPubKey(body.pubkey);
         saveTrustedApi(base, body.pubkey);
       }
-    } else if (apiPubKeyB64 && base === pageDefaultApi()) {
-      saveTrustedApi(base, apiPubKeyB64);
     }
     apiReachable = true;
     apiLatencyMs = latency;
@@ -2572,7 +2570,7 @@ function offerApiSwitchBack() {
   msg.bubble.appendChild(actions);
 }
 
-function restoreSavedApi() {
+function useSavedApi() {
   const saved = initialApiConfig();
   apiUrl = saved.url;
   setApiPubKey(saved.pubkeyB64);
@@ -2582,7 +2580,19 @@ function restoreSavedApi() {
   apiLatencyMs = null;
   healthState = 'checking';
   renderHealth();
+}
+
+function restoreSavedApi() {
+  useSavedApi();
   history.replaceState(null, '', buildComposeUrl());
+  startComposeWarmup();
+}
+
+// The user refused the server or key a link names: nothing may go there afterwards.
+// The link stays in the address bar, so a reload asks again.
+function refuseLinkApi() {
+  useSavedApi();
+  addBotNotice('ERR_UNTRUSTED', null, 'error');
   startComposeWarmup();
 }
 
@@ -3001,6 +3011,19 @@ async function showPinnedApiTrustResult(url, pinnedPubkey, signal = null) {
   const normalizedUrl = normalizeApiUrl(url);
   const verifiedPubkey = await fetchApiPubkey(normalizedUrl, pinnedPubkey, signal);
   if (signal?.aborted) return false;
+  const storedPubkey = normalizePubkeyB64(getTrustedPubkey(normalizedUrl));
+  if (verifiedPubkey === pinnedPubkey && storedPubkey && storedPubkey !== pinnedPubkey) {
+    return await showApiTrustModal({
+      url: normalizedUrl,
+      pubkey: pinnedPubkey,
+      expectedPubkey: storedPubkey,
+      expectedLabel: 'Trusted key',
+      statusClass: 'err',
+      statusText: 'Public key differs from the key trusted before.',
+      acceptLabel: 'Trust new key →',
+      signal,
+    });
+  }
   if (verifiedPubkey === pinnedPubkey) {
     return await showApiTrustModal({
       url: normalizedUrl,
@@ -3115,11 +3138,6 @@ async function showApiTrustModal({
 /* ══════════════════════════════════════════════════════
    Router
    ══════════════════════════════════════════════════════ */
-function openGateForCurrentNote(errorKey) {
-  renderGate();
-  if (errorKey) gateError(appError(errorKey), null);
-}
-
 async function route() {
   const signal = beginApiConfiguration();
   clearPowCache();
@@ -3169,12 +3187,7 @@ async function route() {
     const confirmed = await showPinnedApiTrustResult(apiUrl, pinP, signal);
     if (signal.aborted) return;
     if (!confirmed) {
-      if (hasNote) {
-        curNid = p;
-        curKey = key;
-        openGateForCurrentNote('ERR_UNTRUSTED');
-      }
-      startComposeWarmup();
+      refuseLinkApi();
       return;
     }
     confirmedApiUrl = apiUrl;
@@ -3184,10 +3197,7 @@ async function route() {
     if (signal.aborted) return;
     if (!confirmed) {
       if (hadPinnedApi && hasNote) {
-        curNid = p;
-        curKey = key;
-        openGateForCurrentNote('ERR_UNTRUSTED');
-        startComposeWarmup();
+        refuseLinkApi();
         return;
       }
       apiUrl = hostedDefaultApi();

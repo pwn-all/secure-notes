@@ -138,15 +138,16 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
   vm.runInNewContext(source.slice(0, boundary) + `
     window.security = { encrypt, decrypt, fromb64u, fetchJson, verifyResponseSignature, parseSharedLink, route,
       saveTrustedApi, getTrustedPubkey, getTrustedApis, showApiConfirmModal, setApiPubKey,
-      showApiTrustModal, currentNote: () => ({ nid: curNid, key: curKey }),
+      showApiTrustModal, showPinnedApiTrustResult: (...args) => showPinnedApiTrustResult(...args), currentNote: () => ({ nid: curNid, key: curKey }),
       currentPubkey: () => apiPubKeyB64,
       mockTrust: (hooks) => {
         fetchApiPubkey = hooks.fetchApiPubkey;
         showExternalApiWarningModal = hooks.warning;
-        showPinnedApiTrustResult = hooks.pinned;
+        if (hooks.pinned) showPinnedApiTrustResult = hooks.pinned;
       },
       disableWarmup: () => { startComposeWarmup = async () => {}; pingApi = async () => true; },
       disableRoutingNetwork: () => { startComposeWarmup = async () => {}; pingApi = async () => true; startPresolveView = () => {}; },
+      recordWarmup: fn => { startComposeWarmup = async () => { fn(apiUrl); }; startPresolveView = () => {}; },
       setCurrentKey: key => { curKey = key; }, currentKey: () => curKey,
       prepareCreate: () => {
         powCache.create = { challenge: 'A'.repeat(32), alg: '${POW.alg}', bits: 1, rounds: 1,
@@ -517,6 +518,47 @@ test('after a note from another server the user is offered their own server back
   assert.equal(element('serverHost').textContent, 'notes.example');
   assert.equal(api.currentPubkey(), fixture.pubkey);
   assert.doesNotMatch(api.chatText(), /Switch back/);
+});
+
+test('refusing the server or key of a shared link leaves the user on their own server and key', async () => {
+  const attacker = Buffer.alloc(32, 9).toString('base64url');
+  const nid = Buffer.alloc(16, 7).toString('base64url');
+  const key = Buffer.alloc(32, 8).toString('base64url');
+  for (const query of ['api=' + encodeURIComponent('https://evil.example|' + attacker) + '&p=' + nid, 'pin=' + attacker + '&p=' + nid]) {
+    const { api, element, context } = frontend();
+    const pinged = [];
+    api.recordWarmup(url => pinged.push(url));
+    api.saveTrustedApi('https://notes.example', fixture.pubkey);
+    api.mockTrust({ fetchApiPubkey: async () => attacker, warning: async () => false, pinned: async () => false });
+    context.location = new URL('https://notes.example/?' + query + '#' + key);
+    await api.route();
+    assert.deepEqual(pinged, ['https://notes.example'], query + ': the refused server is not contacted');
+    assert.equal(element('serverHost').textContent, 'notes.example');
+    assert.equal(api.currentPubkey(), fixture.pubkey, query);
+    assert.equal(api.getTrustedPubkey('https://notes.example'), fixture.pubkey);
+    assert.equal(api.isGateVisible(), false);
+    assert.match(api.chatText(), /was not trusted/);
+  }
+});
+
+test('a pin that differs from the trusted key is shown as a changed key and saved only on consent', async () => {
+  const attacker = Buffer.alloc(32, 9).toString('base64url');
+  for (const accept of [false, true]) {
+    const { api, element } = frontend();
+    api.saveTrustedApi('https://notes.example', fixture.pubkey);
+    api.setApiPubKey(attacker);
+    api.mockTrust({ fetchApiPubkey: async (url, expected) => expected || attacker, warning: async () => true });
+    const pending = api.showPinnedApiTrustResult('https://notes.example', attacker);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(element('apiTrustStatus').classList.contains('err'), true);
+    assert.equal(element('apiTrustExpected').textContent.replace(/\?/g, ''), fixture.pubkey);
+    api.mockFetchJson(async () => ({ response: new Response('{}'), body: { ok: true, pubkey: attacker } }));
+    await api.pingApi('https://notes.example');
+    assert.equal(api.getTrustedPubkey('https://notes.example'), fixture.pubkey, 'a ping behind the dialog must not save the key');
+    await element(accept ? 'apiTrustAccept' : 'apiTrustReject').handlers.click();
+    assert.equal(await pending, accept);
+    assert.equal(api.getTrustedPubkey('https://notes.example'), accept ? attacker : fixture.pubkey);
+  }
 });
 
 test('closing a read note removes plaintext from the DOM and drops the key reference', () => {
