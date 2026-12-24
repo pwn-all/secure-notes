@@ -463,10 +463,16 @@ struct NoteEntry {
     expires_at: u64,
 }
 
-impl Drop for NoteEntry {
-    fn drop(&mut self) {
+impl Zeroize for NoteEntry {
+    fn zeroize(&mut self) {
         self.blob.zeroize();
         self.view_token_hash.zeroize();
+    }
+}
+
+impl Drop for NoteEntry {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -3732,22 +3738,19 @@ mod tests {
     }
 
     #[test]
-    fn note_entries_zeroize_their_ciphertext_when_dropped() {
-        // Observable through the moved-out String: the store copy is emptied before drop and
-        // the response wrapper serializes what it holds.
+    fn wiping_a_note_overwrites_its_ciphertext_and_token_hash() {
         let mut entry = NoteEntry {
             blob: "ciphertext".to_owned(),
             view_token_hash: [7u8; 32],
             expires_at: 1,
         };
-        let blob = std::mem::take(&mut entry.blob);
-        assert_eq!(entry.blob, "");
-        drop(entry);
-        let secret = SecretString(blob);
-        assert_eq!(serde_json::to_string(&secret).unwrap(), "\"ciphertext\"");
-        let mut hash = [7u8; 32];
-        hash.zeroize();
-        assert_eq!(hash, [0u8; 32]);
+        let (start, capacity) = (entry.blob.as_ptr(), entry.blob.capacity());
+        entry.zeroize(); // what Drop runs
+        assert!(entry.blob.is_empty());
+        assert_eq!(entry.view_token_hash, [0u8; 32]);
+        // SAFETY: the String still owns this allocation and zeroize initialized all of it.
+        let buffer = unsafe { std::slice::from_raw_parts(start, capacity) };
+        assert!(buffer.iter().all(|byte| *byte == 0));
     }
 
     /// Native verification cost of one 4 MiB evaluation, for docs/pow-spec.md.

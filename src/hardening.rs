@@ -110,8 +110,11 @@ pub fn harden_process() -> RamOnlyReport {
 
 /// SHA-256 of the executable backing this process.
 pub fn hash_current_exe() -> Option<String> {
-    let path = std::env::current_exe().ok()?;
-    let mut file = fs::File::open(path).ok()?;
+    // Opened as the kernel's handle: the path may already hold the next version.
+    #[cfg(target_os = "linux")]
+    let mut file = fs::File::open("/proc/self/exe").ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let mut file = fs::File::open(std::env::current_exe().ok()?).ok()?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -213,6 +216,32 @@ mod tests {
         }
         // Hardening is idempotent.
         assert_eq!(harden_process(), report);
+    }
+
+    /// A deployment may replace the file right after the process starts; the hash must still be
+    /// that of the running program. A copy of this test binary deletes itself and then hashes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passport_hash_does_not_depend_on_the_file_still_at_the_path() {
+        const CHILD: &str = "SECNOTE_TEST_DELETES_ITSELF";
+        let running = std::env::current_exe().unwrap();
+        if let Some(expected) = std::env::var_os(CHILD) {
+            fs::remove_file(running).unwrap();
+            assert_eq!(hash_current_exe().unwrap(), expected.to_str().unwrap());
+            return;
+        }
+        let copy = running.with_extension(format!("copy-{}", std::process::id()));
+        fs::copy(&running, &copy).unwrap();
+        let status = std::process::Command::new(&copy)
+            .args([
+                "--exact",
+                "hardening::tests::passport_hash_does_not_depend_on_the_file_still_at_the_path",
+            ])
+            .env(CHILD, hash_current_exe().unwrap())
+            .status()
+            .unwrap();
+        let _ = fs::remove_file(&copy);
+        assert!(status.success());
     }
 
     #[test]
