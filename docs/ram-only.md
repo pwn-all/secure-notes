@@ -37,7 +37,7 @@ Pinned memory cannot be reclaimed by swapping. With file uploads enabled (`MAX_F
 
 ```json
 "passport": {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "started_at": 1762560000,
   "uptime_secs": 86400,
   "binary_sha256": "9f2c…e1",

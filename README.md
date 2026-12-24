@@ -378,7 +378,7 @@ Gone/expired: `410` with `{ "ok": false, "error": { "code": "gone", "message": "
   "ok": true, "notes": 42, "ram_usage": "2 mb", "pubkey": "<base64url>",
   "max_plaintext_bytes": 32768, "max_blob_bytes": 49152, "max_file_bytes": 0,
   "passport": {
-    "version": "0.1.0", "started_at": 1762560000, "uptime_secs": 86400,
+    "version": "0.2.0", "started_at": 1762560000, "uptime_secs": 86400,
     "binary_sha256": "<hex>",
     "ram_only": { "dumpable": false, "core_dump_limit_zero": true, "memory_locked": false,
                   "memory_lock_detail": "RLIMIT_MEMLOCK is finite; …", "swap_present": false, "zeroize_on_drop": true }
