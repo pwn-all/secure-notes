@@ -39,11 +39,13 @@ another SecNote server. The full API, limits and errors are in `ORIGIN/index.md`
 
 ## Read a note
 
-1. From the link take `nid` (query `p`) and the key (the part after `#`, base64url, 32 bytes).
+1. From the link take `nid` (query `p`) and the key (the part after `#`, base64url, 32 bytes). The note is on the server
+   the link names (its own origin, or the `api` parameter): contact another server than `ORIGIN` only after the user
+   agreed to it. When the link has a `pin`, verify every answer with that key (format in `ORIGIN/index.md` and the README).
 2. `GET ORIGIN/api/v1/init?scope=view` and solve the proof of work with `payload_hash = SHA-256("view:" || nid)`.
 3. `POST ORIGIN/api/v1/notes/<nid>/view` with `{"challenge", "nonce", "view_token"}` returns `{"ok": true, "blob"}`; the
    note is now gone from the server. The first 12 bytes of the decoded blob are the IV, the rest is ciphertext and tag.
-4. HTTP 410 `gone` means it was already read, burned or has expired. A plaintext that starts with the bytes
+4. HTTP 410 `gone` means it was already read, burned or has expired, or that the key in the link is wrong. A plaintext that starts with the bytes
    `00 53 4E 46 01` carries attached files (format in `ORIGIN/index.md`).
 
 ## Python
@@ -53,23 +55,34 @@ another SecNote server. The full API, limits and errors are in `ORIGIN/index.md`
 ```python
 import base64, hashlib, json, os, re, struct, urllib.parse, urllib.request
 from argon2.low_level import Type, hash_secret_raw
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-ORIGIN = "https://notes.example"  # the SecNote instance
+ORIGIN = "https://notes.example"  # the SecNote instance the user agreed to
 
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def unb64u(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+def need(ok, why):
+    if not ok: raise ValueError(why)
 
-def call(path, body=None, origin=ORIGIN):
-    data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(origin + path, data=data, headers={"content-type": "application/json"})
-    with urllib.request.urlopen(req) as r:
-        return json.load(r)
+def call(path, body=None, pubkey=None):
+    data, request_id = None if body is None else json.dumps(body).encode(), b64u(os.urandom(16))
+    req = urllib.request.Request(ORIGIN + path, data=data, headers={"content-type": "application/json",
+                                                                    "x-secnote-request-id": request_id})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        status, signature, raw = r.status, r.headers.get("x-secnote-sig-v2") or "", r.read()
+    if pubkey:  # raises InvalidSignature unless the holder of this key gave this answer to this request
+        signed = "\n".join(["secnote-response-v2", req.get_method(), path, request_id,
+                            b64u(hashlib.sha256(data or b"").digest()), str(status), ""]).encode() + raw
+        Ed25519PublicKey.from_public_bytes(unb64u(pubkey)).verify(unb64u(signature), signed)
+    return json.loads(raw)
 
 def solve(pow, payload_hash):
-    assert pow["alg"] == "argon2id-leading-zero-bits"
+    p = pow["params"]
+    need(pow["alg"] == "argon2id-leading-zero-bits" and 1 <= pow["bits"] <= 12 and 1 <= pow["rounds"] <= 16
+         and p["p"] == 1 and 8 <= p["m_kib"] <= 65536 and 1 <= p["t"] <= 8, "unsupported proof of work")
     salt = hashlib.sha256(b"secnote-pow-argon2id-v1" + unb64u(pow["challenge"]) + payload_hash).digest()
-    p, found, n = pow["params"], [], 0
+    found, n = [], 0
     while len(found) < pow["rounds"]:
         nonce = struct.pack("<Q", n); n += 1
         tag = hash_secret_raw(nonce, salt, time_cost=p["t"], memory_cost=p["m_kib"],
@@ -79,25 +92,46 @@ def solve(pow, payload_hash):
     return b64u(b"".join(found))
 
 def create(text, ttl=86400):
-    init = call("/api/v1/init?scope=create")
+    pubkey = call("/info")["pubkey"]
+    init = call("/api/v1/init?scope=create", pubkey=pubkey)
     key, iv = os.urandom(32), os.urandom(12)
     blob = b64u(iv + AESGCM(key).encrypt(iv, text.encode(), None))
     nonce = solve(init["pow"], hashlib.sha256(struct.pack(">Q", ttl) + blob.encode()).digest())
-    note = call("/api/v1/notes", {"alg": "aes-256-gcm", "challenge": init["pow"]["challenge"], "nonce": nonce,
-                                  "ttl": ttl, "blob": blob, "view_token": b64u(hashlib.sha256(key).digest())})
-    return f"{ORIGIN}/?p={note['nid']}&pin={call('/info')['pubkey']}#{b64u(key)}"
+    note = call("/api/v1/notes", {"alg": "aes-256-gcm", "challenge": init["pow"]["challenge"], "nonce": nonce, "ttl": ttl,
+                                  "blob": blob, "view_token": b64u(hashlib.sha256(key).digest())}, pubkey)
+    return f"{ORIGIN}/?p={note['nid']}&pin={pubkey}#{b64u(key)}"
 
-def read(link):
+def unpack(plain):
+    if len(plain) < 9 or plain[:5] != b"\0SNF\x01":
+        return plain.decode("utf-8", "replace"), []
+    try:
+        pos = 9 + int.from_bytes(plain[5:9], "big")
+        head, parts = json.loads(plain[9:pos]), []
+        for size in [head["text"], *(f["size"] for f in head["files"])]:
+            need(isinstance(size, int) and size >= 0, "bad size")
+            parts.append(plain[pos:pos + size]); pos += size
+        need(pos == len(plain), "bad length")
+        # The sender chose the names: never let one become a path.
+        names = [re.sub(r"[/\\\0]", "_", f["name"]) for f in head["files"]]
+        return parts[0].decode("utf-8", "replace"), list(zip(names, parts[1:]))
+    except (ValueError, KeyError, TypeError):
+        return "", [("note.bin", plain)]  # the server copy is gone, so hand over what there is
+
+def read(link):  # -> (text, [(file name, bytes), ...])
     url = urllib.parse.urlsplit(link)
-    nid, key = urllib.parse.parse_qs(url.query)["p"][0], unb64u(url.fragment)
-    assert url.scheme == "https" and re.fullmatch(r"[A-Za-z0-9_-]{22}", nid)
-    origin = f"https://{url.netloc}"  # the note lives on the server the link names
-    init = call("/api/v1/init?scope=view", origin=origin)
+    query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+    api, _, api_key = query.get("api", "").partition("|")
+    server = api or f"{url.scheme}://{url.netloc}"
+    need(server == ORIGIN, f"this note is on {server}: ask the user before setting ORIGIN to it")
+    nid, key = query.get("p", ""), unb64u(url.fragment)
+    need(re.fullmatch(r"[A-Za-z0-9_-]{22}", nid) and len(key) == 32, "damaged link")
+    pubkey = query.get("pin") or api_key or call("/info")["pubkey"]
+    init = call("/api/v1/init?scope=view", pubkey=pubkey)
     nonce = solve(init["pow"], hashlib.sha256(b"view:" + nid.encode()).digest())
     note = call(f"/api/v1/notes/{nid}/view", {"challenge": init["pow"]["challenge"], "nonce": nonce,
-                                              "view_token": b64u(hashlib.sha256(key).digest())}, origin)
+                                              "view_token": b64u(hashlib.sha256(key).digest())}, pubkey)
     raw = unb64u(note["blob"])
-    return AESGCM(key).decrypt(raw[:12], raw[12:], None).decode()
+    return unpack(AESGCM(key).decrypt(raw[:12], raw[12:], None))
 ```
 
 ## In a browser
