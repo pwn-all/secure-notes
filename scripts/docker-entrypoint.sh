@@ -43,7 +43,7 @@ else
   if [[ "$mode" != "--reload-tls" ]]; then
     [[ "$current_uid" == 0 ]] || fail "automatic certificate setup requires root; use readable existing certificates for a nonroot container"
     [[ -n "$EMAIL" ]] || fail "EMAIL is required for automatic certificate setup"
-    certbot_args=(certonly --standalone --non-interactive --agree-tos --keep-until-expiring --email "$EMAIL" -d "$DOMAIN")
+    certbot_args=(certonly --standalone --non-interactive --agree-tos --keep-until-expiring --cert-name "$DOMAIN" --email "$EMAIL" -d "$DOMAIN")
     [[ "${LETSENCRYPT_STAGING:-0}" == 1 ]] && certbot_args+=(--staging)
     # certbot would keep an unexpired test certificate.
     [[ -e "$TLS_CERT_PATH" ]] && ! usable_certificate && certbot_args+=(--force-renewal)

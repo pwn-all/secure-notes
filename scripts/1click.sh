@@ -72,6 +72,7 @@ else
     --agree-tos
     --keep-until-expiring
     --config-dir "${LETSENCRYPT_DIR%/live}"
+    --cert-name "${DOMAIN}"
     --email "${EMAIL}"
     -d "${DOMAIN}"
   )

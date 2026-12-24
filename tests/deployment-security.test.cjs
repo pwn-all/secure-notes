@@ -129,7 +129,7 @@ test('automatic TLS setup passes staging safely and drops privileges before exec
     put(h.sources, certificate("(STAGING) Let's Encrypt"));
     const result = h.run({ ...AUTOMATIC, LETSENCRYPT_STAGING: '1' });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(h.log(), /certbot:certonly .* --email admin@example.test -d example.test --staging/);
+    assert.match(h.log(), /certbot:certonly .* --cert-name example.test --email admin@example.test -d example.test --staging/);
     assert.match(h.log(), /setpriv:/);
     assert.ok(h.log().includes('|example.test'));
   } finally { h.dispose(); }
