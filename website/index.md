@@ -121,8 +121,10 @@ Errors are `{ "ok": false, "error": { "code": "<code>", "message": "<text>" } }`
 | 400, 415, 422 | `invalid_request` | send the documented JSON fields with `Content-Type: application/json` |
 | 403 | `banned` | too many failed proofs from this address; wait `Retry-After` seconds |
 | 410 | `gone` | the note was read, burned or expired, or the key in the link is wrong |
+| 400 | `invalid_nonce`, `invalid_view_token` | fix the encoding or length; the challenge is still unused |
+| 408 | `request_timeout` | the body arrived too slowly; send it again |
 | 413 | `blob_too_large`, `body_too_large`, `plaintext_too_large` | send less (see `limits`) |
-| 429 | `rate_limited` | too many requests, or too many unfinished uploads at once; wait `Retry-After` seconds |
+| 429 | `rate_limited` | too many requests, too many unfinished uploads at once, or too much stored from this address while the server is more than half full; wait `Retry-After` seconds |
 | 503 | `server_busy` | retry later |
 
 Responses after the request body was read carry an Ed25519 signature in `x-secnote-sig-v2` over the request context and the raw response body; verify it against the `pubkey` you pinned when you need protection against a tampering network. The format is in the source README.

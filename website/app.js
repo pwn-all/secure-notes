@@ -493,7 +493,13 @@ async function fetchApiPubkey(baseUrl, verifyPubkeyB64 = null, signal = null) {
     );
     if (!response.ok || !body?.ok) return null;
     return normalizePubkeyB64(body.pubkey);
-  } catch { return null; }
+  } catch (err) { return err?.network ? undefined : null; }
+}
+
+// `undefined` is a server that did not answer, `null` one that names no key.
+function explainMissingPubkey(fetched) {
+  if (fetched === undefined) addBotNotice('ERR_UNREACHABLE', null, 'error');
+  else showNoPubkeyModal();
 }
 
 function isLoopbackHostname(hostname) {
@@ -1642,7 +1648,7 @@ function describeError(err) {
   if (err?.i18nKey) return { key: err.i18nKey, vars: err.i18nVars };
   const code = err?.code || '';
   const retryAfter = Number.isFinite(err?.retryAfter) ? err.retryAfter : null;
-  if (code === 'rate_limited') return { key: 'ERR_RATE', vars: { seconds: retryAfter || 60 } };
+  if (code === 'rate_limited' || err?.status === 429) return { key: 'ERR_RATE', vars: { seconds: retryAfter || 60 } };
   if (code === 'banned') return { key: 'ERR_BANNED', vars: { seconds: retryAfter || 300 } };
   if (code === 'server_busy' || err?.status === 503) return { key: 'ERR_BUSY' };
   if (['blob_too_large', 'body_too_large', 'plaintext_too_large'].includes(code) || err?.status === 413) return { key: 'ERR_TOO_LARGE' };
@@ -2282,6 +2288,7 @@ function cancelledError() {
 
 // Encrypt → prove (Argon2id) → upload. Shared by the chat and the WebMCP tool.
 async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
+  if (!apiPubKeyB64) await startComposeWarmup(); // first contact: signed calls need the key from /info
   const base = apiBase();
   const version = powContextVersion;
   const isCurrent = () => powContextVersion === version && apiBase() === base;
@@ -2790,20 +2797,29 @@ async function startComposeWarmup() {
   const signal = apiConfigController?.signal;
   const ok = await pingApi(apiUrl);
   if (seq !== composeWarmupSeq) return;
-  if (!ok) { if (apiKeyMismatch) askAboutChangedKey(signal); return; }
+  if (!ok) { askAboutChangedKey(signal); return; }
   getPowInit('create').catch(err => {
     if (seq === composeWarmupSeq && err?.code === 'no_pubkey') setHealth('warn');
   });
+}
+
+async function checkHealth() {
+  const signal = apiConfigController?.signal;
+  // No question on top of a dialog that is already open.
+  if (!await pingApi(apiUrl) && ['oApiTrust', 'oApiConfirm'].every(id => $(id).classList.contains('hidden'))) askAboutChangedKey(signal);
 }
 
 // The server of this page signs with another key than the trusted one: it was restarted without a fixed
 // SIGNING_KEY, or somebody sits in between. Only the user can tell, so ask, once per page load.
 async function askAboutChangedKey(signal) {
   const base = apiBase();
-  if (keyChangeAsked || signal?.aborted || base !== pageDefaultApi()) return;
+  if (!apiKeyMismatch || keyChangeAsked || signal?.aborted || base !== pageDefaultApi()) return;
   keyChangeAsked = true;
   const pubkey = await fetchApiPubkey(base, null, signal);
-  if (!pubkey || pubkey === apiPubKeyB64) return;
+  if (!pubkey || signal?.aborted || base !== apiBase() || pubkey === apiPubKeyB64) {
+    keyChangeAsked = false; // nothing was shown
+    return;
+  }
   const accepted = await showApiTrustModal({
     url: base,
     pubkey,
@@ -2887,10 +2903,12 @@ $('saveSettings').addEventListener('click', async () => {
 
   storageSet(LS_KEY, nextApi);
   const version = powContextVersion;
+  const serverChanged = nextApi !== apiUrl;
   useApi(nextApi, pubkey);
   keyChangeAsked = false;
   startComposeWarmup();
-  if (version !== powContextVersion && !viewInFlight) startPresolveView();
+  if (serverChanged) cancelGate(); // the waiting note is on the other server: its token must not go here
+  else if (version !== powContextVersion && !viewInFlight) startPresolveView();
 });
 
 /* ── Runtime placeholder replacement (privacy policy, JSON-LD) ── */
@@ -3033,7 +3051,7 @@ async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   const fetchedPubkey = await fetchApiPubkey(normalizedUrl, null, signal);
   if (signal?.aborted) return false;
   if (!fetchedPubkey) {
-    showNoPubkeyModal();
+    explainMissingPubkey(fetchedPubkey);
     return false;
   }
   const referencePubkey = storedPubkey || pinnedPubkey;
@@ -3089,7 +3107,7 @@ async function showPinnedApiTrustResult(url, pinnedPubkey, signal = null) {
   const fetchedPubkey = await fetchApiPubkey(normalizedUrl, null, signal);
   if (signal?.aborted) return false;
   if (!fetchedPubkey) {
-    showNoPubkeyModal();
+    explainMissingPubkey(fetchedPubkey);
     return false;
   }
   await showApiTrustModal({
@@ -3306,7 +3324,7 @@ updateCharMeter();
 updateComposerLimits();
 loadLang(detectLang());
 setInterval(() => {
-  if (document.visibilityState !== 'hidden') pingApi(apiUrl);
+  if (document.visibilityState !== 'hidden') checkHealth();
 }, HEALTH_INTERVAL_MS);
 
 /* ── WebMCP: expose note creation to browser AI agents (operator opt-in) ── */

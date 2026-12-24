@@ -141,7 +141,7 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
   vm.runInNewContext(source.slice(0, boundary) + `
     window.security = { encrypt, decrypt, fromb64u, fetchJson, verifyResponseSignature, parseSharedLink, route,
       saveTrustedApi, getTrustedPubkey, getTrustedApis, showApiConfirmModal, setApiPubKey: key => useApi(apiUrl, key),
-      startComposeWarmup: () => startComposeWarmup(), createNote, solvePoW: (...args) => solvePoW(...args), clearPowCache, cancelledError, sendNote,
+      startComposeWarmup: () => startComposeWarmup(), checkHealth, createNote, solvePoW: (...args) => solvePoW(...args), clearPowCache, cancelledError, sendNote,
       mockSolver: () => { solvePoW = async () => 'test-nonce'; },
       showApiTrustModal, showPinnedApiTrustResult: (...args) => showPinnedApiTrustResult(...args), currentNote: () => ({ nid: curNid, key: curKey }),
       currentPubkey: () => apiPubKeyB64,
@@ -792,12 +792,20 @@ test('a changed key of this site is offered to the user and never trusted silent
     api.saveTrustedApi('https://notes.example', fixture.pubkey);
     api.setApiPubKey(fixture.pubkey);
     const { server } = fakeServer({ pubkey: replacement });
+    let offline = 0;
     api.mockFetchJson(async (url, options) => {
       const key = 'verifyPubkeyB64' in options ? options.verifyPubkeyB64 : api.currentPubkey();
+      if (!key && offline-- > 0) throw Object.assign(new Error('network error'), { network: true });
       if (key && key !== replacement) throw Object.assign(new Error('response signature invalid'), { code: 'bad_signature' });
       return server(url, options);
     });
-    await api.startComposeWarmup();
+    for (const id of ['oApiTrust', 'oApiConfirm']) element(id).classList.add('hidden');
+    // An open tab notices it with the regular health check; one lost answer must not use up the question.
+    offline = 1;
+    await api.checkHealth();
+    await settle();
+    assert.equal(element('oApiTrust').classList.contains('hidden'), true);
+    await api.checkHealth();
     await settle();
     assert.equal(element('apiTrustStatus').textContent, 'Public key differs from the key trusted before.');
     assert.equal(api.currentPubkey(), fixture.pubkey);
@@ -810,13 +818,61 @@ test('a changed key of this site is offered to the user and never trusted silent
 });
 
 test('an unsigned overload answer is reported as a busy server, not as tampering', async () => {
-  const { api, element } = frontend({ fetchImpl: async () => new Response('{"error":{"message":"<injected>"}}', { status: 503 }) });
-  api.setApiPubKey(fixture.pubkey);
+  for (const [status, message] of [[503, /server is busy/], [429, /Too many requests/], [413, /too large/], [408, /unreachable/]]) {
+    const { api, element } = frontend({ fetchImpl: async () => new Response('{"error":{"message":"<injected>"}}', { status }) });
+    api.setApiPubKey(fixture.pubkey);
+    api.mockSolver();
+    element('noteInput').value = 'secret';
+    await element('composer').handlers.submit({ preventDefault() {} });
+    assert.match(api.chatText(), message);
+    assert.doesNotMatch(api.chatText(), /injected|signature/);
+  }
+});
+
+test('a first visitor who sends at once waits for the key instead of being told that signing is off', async () => {
+  const { api, element } = frontend();
+  const info = deferred();
+  const { server, calls } = fakeServer({ hold: { '/info': info.promise } });
+  api.mockFetchJson(server);
   api.mockSolver();
-  element('noteInput').value = 'secret';
-  await element('composer').handlers.submit({ preventDefault() {} });
-  assert.match(api.chatText(), /server is busy/);
-  assert.doesNotMatch(api.chatText(), /injected|signature/);
+  element('oNoPubkey').classList.add('hidden');
+  element('noteInput').value = 'quick';
+  const sending = element('composer').handlers.submit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual([...new Set(calls.map(call => call.path))], ['/info']);
+  info.open();
+  await sending;
+  assert.match(api.chatText(), /one-time link/);
+  assert.equal(element('oNoPubkey').classList.contains('hidden'), true);
+});
+
+test('changing the server while a note waits never sends its token to the new server', async () => {
+  const { api, element, context } = frontend();
+  const { server, calls } = fakeServer();
+  api.mockFetchJson(server);
+  api.mockSolver();
+  api.saveTrustedApi('https://notes.example', fixture.pubkey);
+  context.location = new URL('https://notes.example/?p=' + Buffer.alloc(16, 7).toString('base64url') + '#' + Buffer.alloc(32, 8).toString('base64url'));
+  await api.route();
+  await settle();
+  const reveal = element('revealBtn');
+  await connect(element, 'https://other.example|' + fixture.pubkey);
+  await settle();
+  assert.equal(api.isGateVisible(), false);
+  await reveal.click();
+  assert.ok(calls.every(call => !call.path.endsWith('/view')));
+  assert.match(api.chatText(), /stays sealed/);
+});
+
+test('an accepted server that does not answer is called unreachable, not unsigned', async () => {
+  const { api, element } = frontend({ fetchImpl: async () => { throw new TypeError('offline'); } });
+  element('oNoPubkey').classList.add('hidden');
+  const connecting = connect(element, 'https://down.example');
+  await settle();
+  await element('apiConfirmAccept').handlers.click();
+  await connecting;
+  assert.match(api.chatText(), /unreachable/);
+  assert.equal(element('oNoPubkey').classList.contains('hidden'), true);
 });
 
 test('QR codes of long links match output that was decoded with an independent reader', () => {
@@ -1142,7 +1198,7 @@ test('the page, manifest and service worker registration use only relative paths
   assert.doesNotMatch(readFileSync('website/sw.js', 'utf8'), /['"]\/(?:app|styles|argon2|langs|index)/, 'the worker shell is relative');
 });
 
-test('certificate setup creates a private env file and safely preserves existing values', () => {
+test('certificate setup creates a private env file and safely preserves existing values', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'secnote-setup-'));
   try {
     const certificate = issuer => spawnSync('openssl', ['req', '-x509', '-newkey', 'ec',
@@ -1179,6 +1235,12 @@ test('certificate setup creates a private env file and safely preserves existing
     assert.equal(contents.match(/SIGNING_KEY=.*/g).join(), 'SIGNING_KEY=test-only-placeholder');
     assert.ok(contents.includes('TLS_CERT_PATH=' + join(certificates, 'example.test/fullchain.pem')));
     assert.ok(contents.includes('TLS_KEY_PATH=' + join(certificates, 'example.test/privkey.pem')));
+    // The public port an operator added survives a rerun; another host does not.
+    for (const [before, after] of [['example.test:443', 'example.test:443'], ['old.test:443', 'example.test']]) {
+      writeFileSync(envFile, 'SIGNING_KEY=test-only-placeholder\nPUBLIC_HOST=' + before + '\n');
+      setup();
+      assert.equal(readFileSync(envFile, 'utf8').match(/^PUBLIC_HOST=.*$/mg).join(), 'PUBLIC_HOST=' + after);
+    }
     const symlink = join(directory, 'linked.env');
     symlinkSync(envFile, symlink);
     const rejected = run({ ENV_FILE: symlink });
@@ -1192,24 +1254,25 @@ test('certificate setup creates a private env file and safely preserves existing
     const misplaced = run();
     assert.equal(misplaced.status, 1);
     assert.match(misplaced.stdout, /directory named live/);
-    if (process.getuid() !== 0) return;
-    const live = join(directory, 'acme/live'), bin = join(directory, 'bin');
-    mkdirSync(bin);
-    writeFileSync(join(bin, 'certbot'), `#!/usr/bin/env bash
+    await t.test('certbot is run for the right directory, and .env waits for its result', { skip: process.getuid() !== 0 && 'the script asks for root' }, () => {
+      const live = join(directory, 'acme/live'), bin = join(directory, 'bin');
+      mkdirSync(bin);
+      writeFileSync(join(bin, 'certbot'), `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$HARNESS_LOG"
 if [[ -n "\${ISSUED:-}" ]]; then mkdir -p "${live}/example.test"; cp "$ISSUED" "${live}/example.test/fullchain.pem"; echo key > "${live}/example.test/privkey.pem"; fi
 `, { mode: 0o755 });
-    const log = join(directory, 'certbot.log'), issued = join(directory, 'issued.pem');
-    writeFileSync(issued, certificate('Test CA'));
-    const acme = { LETSENCRYPT_DIR: live, HARNESS_LOG: log, PATH: bin + ':' + process.env.PATH };
-    const before = readFileSync(envFile, 'utf8');
-    assert.equal(run(acme).status, 1);
-    assert.equal(readFileSync(envFile, 'utf8'), before);
-    assert.equal(run({ ...acme, ISSUED: issued }).status, 0);
-    assert.ok(readFileSync(envFile, 'utf8').includes('TLS_CERT_PATH=' + join(live, 'example.test/fullchain.pem')));
-    assert.ok(readFileSync(log, 'utf8').includes('--config-dir ' + join(directory, 'acme') + ' '));
-    writeFileSync(join(live, 'example.test/fullchain.pem'), certificate("(STAGING) Let's Encrypt"));
-    assert.equal(run({ ...acme, ISSUED: issued }).status, 0);
-    assert.match(readFileSync(log, 'utf8').trim().split('\n').at(-1), /--force-renewal$/);
+      const log = join(directory, 'certbot.log'), issued = join(directory, 'issued.pem');
+      writeFileSync(issued, certificate('Test CA'));
+      const acme = { LETSENCRYPT_DIR: live, HARNESS_LOG: log, PATH: bin + ':' + process.env.PATH };
+      const before = readFileSync(envFile, 'utf8');
+      assert.equal(run(acme).status, 1);
+      assert.equal(readFileSync(envFile, 'utf8'), before);
+      assert.equal(run({ ...acme, ISSUED: issued }).status, 0);
+      assert.ok(readFileSync(envFile, 'utf8').includes('TLS_CERT_PATH=' + join(live, 'example.test/fullchain.pem')));
+      assert.ok(readFileSync(log, 'utf8').includes('--config-dir ' + join(directory, 'acme') + ' '));
+      writeFileSync(join(live, 'example.test/fullchain.pem'), certificate("(STAGING) Let's Encrypt"));
+      assert.equal(run({ ...acme, ISSUED: issued }).status, 0);
+      assert.match(readFileSync(log, 'utf8').trim().split('\n').at(-1), /--force-renewal$/);
+    });
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
