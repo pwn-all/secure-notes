@@ -151,6 +151,7 @@ async function main() {
         await page.reload();
         await page.waitForSelector('#composer', { timeout: 10000 });
         await page.waitForSelector('#apiDot.err', { timeout: 20000 });
+        assert.equal(await page.textContent('.hero-title'), 'Каким секретом хотите поделиться?', 'the language works offline');
         state.down = false;
 
         assert.deepEqual(state.stray, [], 'every request stays inside the page directory or goes to the API');

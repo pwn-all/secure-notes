@@ -1045,6 +1045,8 @@ for (const base of DEPLOYMENTS) {
     await sw.install();
     const shell = [...sw.cached.keys()];
     assert.ok(shell.includes(base) && shell.includes(base + 'app.js') && shell.includes(base + 'argon2.js'), 'the shell is cached under the page directory');
+    const languages = readdirSync('website/langs').map(name => base + 'langs/' + name);
+    assert.deepEqual(shell.filter(url => url.includes('/langs/')).sort(), languages.sort(), 'every language works offline after the first visit');
     assert.ok(shell.every(url => url.startsWith(base)), 'nothing outside the page directory is cached: ' + shell.join(' '));
     sw.cached.clear();
 

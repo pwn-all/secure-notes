@@ -3,10 +3,11 @@
 const CACHE = 'secnote-v7';
 const BASE = new URL('./', self.location.href).href;
 const at = path => new URL(path, BASE).href;
-const SHELL = ['./', 'app-config.js', 'app.js', 'styles.css', 'pow-worker.js', 'argon2.js', 'qrcode.min.js', 'logo.svg', 'manifest.json'].map(at);
+// The languages belong to the shell: the first visit loads its language before this worker can cache it.
+const SHELL = ['./', 'app-config.js', 'app.js', 'styles.css', 'pow-worker.js', 'argon2.js', 'qrcode.min.js', 'logo.svg', 'manifest.json',
+  ...['en', 'ru', 'ua', 'de', 'es', 'fr', 'pt', 'ar', 'bn', 'cn', 'hi', 'ur'].map(lang => 'langs/' + lang + '.json')].map(at);
 const INDEX = at('index.html');
-const STATIC_URLS = new Set([...SHELL, INDEX,
-  ...['en', 'ru', 'ua', 'de', 'es', 'fr', 'pt', 'ar', 'bn', 'cn', 'hi', 'ur'].map(lang => at('langs/' + lang + '.json'))]);
+const STATIC_URLS = new Set([...SHELL, INDEX]);
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)));
