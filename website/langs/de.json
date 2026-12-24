@@ -116,7 +116,7 @@
   "EX_S3_T": "Ihr Browser beweist, dass Sie kein Spam-Roboter sind",
   "EX_S3_D": "Argon2id mit {mem} pro Versuch · Lösungen: {rounds} · Versuche im Schnitt: ≈ {tries} · gebunden an SHA-256(ttl ‖ Chiffretext)",
   "EX_S4_T": "Nur die verschlossene Box geht an den Server",
-  "EX_S4_D": "Nur im RAM gespeichert: Chiffretext + SHA-256(Lese-Token) · jede Antwort ist mit Ed25519 signiert",
+  "EX_S4_D": "Nur im RAM gespeichert: Chiffretext + SHA-256(Lese-Token) · Antworten sind mit Ed25519 signiert",
   "EX_S5_T": "Der Schlüssel reist im Link mit, hinter dem #",
   "EX_S5_D": "Browser senden das #Fragment nie an Server · ?p= ist eine zufällige 128-Bit-ID",
   "EX_S6_T": "Ihr Freund öffnet es — genau einmal",

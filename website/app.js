@@ -73,14 +73,15 @@ const powCache = { create: null, view: null };
 const powInitPromises = { create: null, view: null };
 let powContextVersion = 0;
 let powAbort = new AbortController();
+let viewAbort = new AbortController();
 let presolvedViewNonce = null;
-let presolveViewPromise = null;
 let presolveViewState = null;
 let viewRefreshTimer = null;
 let apiReachable = false;
 let apiKeyMismatch = false;
 let keyChangeAsked = false;
 let apiCheckSeq = 0;
+let runningPing = null;
 let composeWarmupSeq = 0;
 let maxPlaintextBytes = DEFAULT_MAX_PLAINTEXT_BYTES;
 let maxBlobBytes = DEFAULT_MAX_BLOB_BYTES;
@@ -88,6 +89,7 @@ let maxFileBytes = 0;
 let confirmedApiUrl = null;
 let createInFlight = false;
 let viewInFlight = false;
+let navigationWaiting = false;
 let apiConfigController = null;
 let attachments = [];
 let attachSeq = 0;
@@ -229,7 +231,7 @@ const BUILTIN_I18N = {
     EX_S3_T: 'It proves it is not a spam robot',
     EX_S3_D: 'Argon2id with {mem} per try · {rounds} solutions ≈ {tries} tries · tied to SHA-256(ttl ‖ ciphertext)',
     EX_S4_T: 'Only the locked box goes to the server',
-    EX_S4_D: 'Kept in RAM only: ciphertext + SHA-256(view token) · every reply is signed with Ed25519',
+    EX_S4_D: 'Kept in RAM only: ciphertext + SHA-256(view token) · replies are signed with Ed25519',
     EX_S5_T: 'The key travels inside the link, after #',
     EX_S5_D: 'Browsers never send the #fragment to servers · ?p= is a random 128-bit id',
     EX_S6_T: 'Your friend opens it — exactly once',
@@ -478,6 +480,7 @@ function saveTrustedApi(url, pubkey) {
   try { localStorage.setItem(LS_TRUSTED_KEY, JSON.stringify(map)); } catch {}
 }
 
+// The key a server names, null when it names none, or the error that kept it from answering.
 async function fetchApiPubkey(baseUrl, verifyPubkeyB64 = null, signal = null) {
   const expectedPubkey = normalizePubkeyB64(verifyPubkeyB64);
   try {
@@ -491,24 +494,20 @@ async function fetchApiPubkey(baseUrl, verifyPubkeyB64 = null, signal = null) {
       },
       4000
     );
-    if (!response.ok || !body?.ok) return null;
-    return normalizePubkeyB64(body.pubkey);
-  } catch (err) { return err?.network ? undefined : null; }
+    if (!response.ok) return responseError(response, body);
+    return normalizePubkeyB64(body?.pubkey);
+  } catch (err) { return err; }
 }
 
-// `undefined` is a server that did not answer, `null` one that names no key.
 function explainMissingPubkey(fetched) {
-  if (fetched === undefined) addBotNotice('ERR_UNREACHABLE', null, 'error');
-  else showNoPubkeyModal();
+  if (!fetched) { showNoPubkeyModal(); return; }
+  const { key, vars } = describeError(fetched);
+  addBotNotice(key, vars, 'error');
 }
 
+// The two names of this device that the page's connection policy allows over HTTP.
 function isLoopbackHostname(hostname) {
-  const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
-  if (host === 'localhost' || host === '[::1]' || host === '::1') return true;
-  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!match) return false;
-  const octets = match.slice(1).map(Number);
-  return octets[0] === 127 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255);
+  return hostname === 'localhost' || hostname === '127.0.0.1';
 }
 
 function isSafeApiTransport(raw) {
@@ -559,7 +558,7 @@ function setApiQueryParam(url, api, pubkeyB64 = null) {
   const normalizedPubkey = normalizePubkeyB64(pubkeyB64);
   url.searchParams.delete('api');
   url.searchParams.delete('pin');
-  if (!pageApi || normalizedApi !== pageApi) {
+  if (normalizedApi !== pageApi || normalizedApi !== hostedDefaultApi(url)) {
     url.searchParams.set('api', apiConfigString(normalizedApi, normalizedPubkey));
   }
 }
@@ -583,19 +582,25 @@ function apiHostLabel(url = apiUrl) {
   return base === hostedDefaultApi() ? DEFAULT_API_LABEL + ' (' + base.replace(/^https?:\/\//, '') + ')' : base.replace(/^https?:\/\//, '');
 }
 
+// Drops the work for the note at the gate only; a message that is being sent goes on.
+function clearViewPow() {
+  viewAbort.abort();
+  viewAbort = new AbortController();
+  clearTimeout(viewRefreshTimer);
+  viewRefreshTimer = null;
+  powCache.view = null;
+  presolvedViewNonce = null;
+  presolveViewState = null;
+}
+
 function clearPowCache() {
   powContextVersion++;
   powAbort.abort();
   powAbort = new AbortController();
-  clearTimeout(viewRefreshTimer);
   powCache.create = null;
-  powCache.view = null;
   powInitPromises.create = null;
   powInitPromises.view = null;
-  presolvedViewNonce = null;
-  presolveViewPromise = null;
-  presolveViewState = null;
-  viewRefreshTimer = null;
+  clearViewPow();
 }
 
 // The one place that switches server and key together: work for the previous pair is dropped.
@@ -608,7 +613,10 @@ function useApi(url, pubkeyB64) {
   apiVerifyKey = null;
   clearPowCache();
   updateServerInfo({});
-  if (serverChanged) resetServerLimits();
+  if (serverChanged) {
+    resetServerLimits();
+    lastCreatePow = null;
+  }
   apiReachable = false;
   apiLatencyMs = null;
   healthState = 'checking';
@@ -635,8 +643,10 @@ function selectedTtl() {
   return +document.querySelector('input[name="ttl"]:checked').value;
 }
 
+// A text that starts like a file envelope is sent inside one, which counts against the text limit.
 function plaintextByteLength(text) {
-  return te.encode(text).length;
+  const bytes = te.encode(text);
+  return bytes.length + (hasEnvelopeMagic(bytes) ? FILE_ENVELOPE_PREFIX_BYTES + envelopeHeader(bytes.length).length : 0);
 }
 
 function scheduleViewPowRefresh(expiresAt) {
@@ -644,12 +654,8 @@ function scheduleViewPowRefresh(expiresAt) {
   if (!expiresAt) return;
   const delay = Math.max(1000, expiresAt * 1000 - Date.now() - POW_REFRESH_SKEW_MS);
   viewRefreshTimer = setTimeout(() => {
-    viewRefreshTimer = null;
-    if (!isGateVisible()) return;
-    powCache.view = null;
-    presolvedViewNonce = null;
-    presolveViewPromise = null;
-    presolveViewState = null;
+    if (!isGateVisible() || viewInFlight) return;
+    clearViewPow();
     startPresolveView();
   }, delay);
 }
@@ -918,9 +924,18 @@ function updateServerInfo(body) {
   }
 }
 
-async function pingApi(url) {
-  const seq = ++apiCheckSeq;
+// Everyone who asks about the same server and key at the same time gets the answer of one request.
+function pingApi(url) {
   const base = apiBase(url);
+  const target = apiConfigString(base, apiPubKeyB64);
+  if (runningPing?.target === target) return runningPing.answer;
+  const ping = { target, answer: requestInfo(base).finally(() => { if (runningPing === ping) runningPing = null; }) };
+  runningPing = ping;
+  return ping.answer;
+}
+
+async function requestInfo(base) {
+  const seq = ++apiCheckSeq;
   const signed = !!apiPubKeyB64;
   if (!apiReachable) setHealth('checking');
 
@@ -1195,10 +1210,19 @@ async function readFileBytes(file) {
   }
 }
 
+function envelopeHeader(textBytes, files = []) {
+  return te.encode(JSON.stringify({
+    v: 1,
+    text: textBytes,
+    files: files.map(file => ({ name: cleanFileName(file.name), type: cleanMime(file.type), size: file.size })),
+  }));
+}
+
 async function buildPlaintext(text, files) {
   const textBytes = te.encode(text);
-  if (textBytes.byteLength > maxPlaintextBytes) {
-    throw appError('ERR_TEXT_TOO_LARGE', { size: formatBytes(textBytes.byteLength), limit: formatBytes(maxPlaintextBytes) },
+  const textSize = plaintextByteLength(text);
+  if (textSize > maxPlaintextBytes) {
+    throw appError('ERR_TEXT_TOO_LARGE', { size: formatBytes(textSize), limit: formatBytes(maxPlaintextBytes) },
       'note exceeds ' + maxPlaintextBytes.toLocaleString() + ' bytes');
   }
   // Text that itself starts like an envelope is wrapped in one, or the reader would try to unpack it.
@@ -1207,11 +1231,7 @@ async function buildPlaintext(text, files) {
   if (files.length > MAX_FILES) throw appError('ERR_FILES_TOO_MANY', { count: MAX_FILES });
   const total = files.reduce((sum, file) => sum + file.size, 0);
   if (total > maxFileBytes) throw appError('ERR_FILES_TOO_LARGE', { size: formatBytes(total), limit: formatBytes(maxFileBytes) });
-  const header = te.encode(JSON.stringify({
-    v: 1,
-    text: textBytes.byteLength,
-    files: files.map(file => ({ name: cleanFileName(file.name), type: cleanMime(file.type), size: file.size })),
-  }));
+  const header = envelopeHeader(textBytes.length, files);
   if (FILE_ENVELOPE_PREFIX_BYTES + header.length > FILE_ENVELOPE_OVERHEAD_BYTES) throw appError('ERR_FILES_TOO_MANY', { count: MAX_FILES });
   const out = new Uint8Array(FILE_ENVELOPE_PREFIX_BYTES + header.length + textBytes.length + total);
   out.set(FILE_ENVELOPE_MAGIC, 0);
@@ -1228,30 +1248,26 @@ async function buildPlaintext(text, files) {
   return out;
 }
 
+// The server copy is gone by now, so an envelope that does not add up is handed over as one file.
 function decodeNotePlaintext(bytes) {
   if (!hasEnvelopeMagic(bytes)) return { text: noteText.decode(bytes), files: [] };
-  const malformed = () => appError('ERR_MALFORMED', null, 'malformed note envelope');
+  return unpackEnvelope(bytes) || { text: '', files: [{ name: 'note.bin', type: cleanMime(), size: bytes.length, data: bytes }] };
+}
+
+function unpackEnvelope(bytes) {
   const headerLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(FILE_ENVELOPE_MAGIC.length, false);
-  if (headerLen > FILE_ENVELOPE_OVERHEAD_BYTES - FILE_ENVELOPE_PREFIX_BYTES || FILE_ENVELOPE_PREFIX_BYTES + headerLen > bytes.length) throw malformed();
+  let offset = FILE_ENVELOPE_PREFIX_BYTES + headerLen;
+  if (offset > FILE_ENVELOPE_OVERHEAD_BYTES || offset > bytes.length) return null;
   let header;
   try {
-    header = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(FILE_ENVELOPE_PREFIX_BYTES, FILE_ENVELOPE_PREFIX_BYTES + headerLen)));
-  } catch { throw malformed(); }
-  if (!header || header.v !== 1 || !Number.isInteger(header.text) || header.text < 0 ||
-      !Array.isArray(header.files) || header.files.length > MAX_FILES) throw malformed();
-  let offset = FILE_ENVELOPE_PREFIX_BYTES + headerLen;
-  if (offset + header.text > bytes.length) throw malformed();
-  const text = noteText.decode(bytes.subarray(offset, offset + header.text));
-  offset += header.text;
-  const files = header.files.map(meta => {
-    if (!meta || typeof meta.name !== 'string' || typeof meta.type !== 'string' ||
-        !Number.isInteger(meta.size) || meta.size < 0 || offset + meta.size > bytes.length) throw malformed();
-    const data = bytes.subarray(offset, offset + meta.size);
-    offset += meta.size;
-    return { name: cleanFileName(meta.name), type: cleanMime(meta.type), size: meta.size, data };
-  });
-  if (offset !== bytes.length) throw malformed();
-  return { text, files };
+    header = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(FILE_ENVELOPE_PREFIX_BYTES, offset)));
+  } catch { return null; }
+  if (header?.v !== 1 || !Number.isInteger(header.text) || header.text < 0 || !Array.isArray(header.files) ||
+      header.files.some(meta => typeof meta?.name !== 'string' || typeof meta.type !== 'string' || !Number.isInteger(meta.size) || meta.size < 0) ||
+      header.files.reduce((end, meta) => end + meta.size, offset + header.text) !== bytes.length) return null;
+  const take = size => bytes.subarray(offset, offset += size);
+  const text = noteText.decode(take(header.text));
+  return { text, files: header.files.map(meta => ({ name: cleanFileName(meta.name), type: cleanMime(meta.type), size: meta.size, data: take(meta.size) })) };
 }
 
 async function encrypt(text, files = []) {
@@ -1395,7 +1411,7 @@ async function solvePoWInMainThread(payload, onProgress) {
 }
 
 async function solvePoW(work, onProgress) {
-  const payload = { ...work, signal: powAbort.signal };
+  const payload = { signal: powAbort.signal, ...work };
   if (location.protocol === 'file:') return solvePoWInMainThread(payload, onProgress);
 
   try {
@@ -1414,10 +1430,9 @@ function pageBaseUrl() {
 
 function buildHostedShareUrl(nid, keyB64) {
   const remoteBase = apiBase();
-  if (/^https:\/\//.test(remoteBase) && !isLoopbackHostname(new URL(remoteBase).hostname)) {
-    // The API sits at the root of its origin. When that is this page's origin, the link opens this
-    // page's directory (the frontend may live under a path); otherwise the API server's own frontend.
-    const url = remoteBase === pageDefaultApi() ? pageBaseUrl() : new URL('/', remoteBase);
+  if (/^https:\/\//.test(remoteBase) && !isLoopbackHostname(new URL(remoteBase).hostname) && remoteBase !== pageDefaultApi()) {
+    // Another server: the link opens its own frontend, at the root of its origin.
+    const url = new URL('/', remoteBase);
     url.searchParams.set('p', nid);
     setPinQueryParam(url, apiPubKeyB64);
     url.hash = keyB64;
@@ -1469,7 +1484,7 @@ function parseSharedLink(raw) {
   if (!KEY_RE.test(key)) throw new Error('invalid key format');
 
   const rawApiParam = parsed.searchParams.get('api') ||
-    (/^https?:$/.test(parsed.protocol) ? parsed.origin : apiUrl);
+    (!/^https?:$/.test(parsed.protocol) ? apiUrl : parsed.origin === location.origin ? hostedDefaultApi() : parsed.origin);
   const rawPinParam = parsed.searchParams.get('pin');
   const { urlStr: rawApiUrl, pubkeyB64: linkPubkey } = parseApiConfig(rawApiParam);
   if (!isSafeApiTransport(rawApiUrl)) throw new Error('link API must be HTTPS, or HTTP on localhost');
@@ -1486,8 +1501,7 @@ function parseSharedLink(raw) {
   };
 }
 
-async function openSharedLink(raw) {
-  if (viewInFlight) throw new Error('wait until the current note is open');
+function openedLinkUrl(raw) {
   const link = parseSharedLink(raw);
   const url = new URL(location.href);
   url.search = '';
@@ -1501,9 +1515,7 @@ async function openSharedLink(raw) {
     }
   }
   url.hash = link.key;
-
-  history.pushState(null, '', url.toString());
-  await route();
+  return url.toString();
 }
 
 /* ══════════════════════════════════════════════════════
@@ -1738,7 +1750,7 @@ function maskSecret(el) {
   return el;
 }
 
-function renderLinkReply(msg, { url, nid }) {
+function renderLinkReply(msg, { url, localUrl }) {
   msg.bubble.replaceChildren();
   msg.bubble.appendChild(i18nEl('p', '', 'LINK_READY'));
 
@@ -1777,10 +1789,9 @@ function renderLinkReply(msg, { url, nid }) {
   msg.bubble.appendChild(qrWrap);
 
   if (location.protocol === 'file:') {
-    const local = buildLocalShareUrl(nid, url.slice(hashAt + 1));
     msg.bubble.appendChild(i18nEl('p', 'link-hint', 'LINK_LOCAL_COPY'));
     const localBox = h('div', 'link-box');
-    localBox.appendChild(h('span', 'link-text', local));
+    localBox.appendChild(h('span', 'link-text', localUrl));
     msg.bubble.appendChild(maskSecret(localBox));
   }
   msg.root.classList.add('msg-link');
@@ -2084,14 +2095,7 @@ async function runCommand(cmd) {
   reply.remove();
   if (cmd.name === '/faq') renderFaq();
   else if (cmd.name === '/help') renderHelp();
-  else if (cmd.name === '/open') {
-    if (!cmd.arg) { addBotNotice('ERR_OPEN_USAGE', null, 'warn'); return; }
-    try {
-      await openSharedLink(cmd.arg);
-    } catch (err) {
-      addBotNotice('ERR_GENERIC', { message: String(err.message || 'error') }, 'error');
-    }
-  }
+  else addBotNotice('ERR_OPEN_USAGE', null, 'warn'); // submitComposer() handles /open with a link
 }
 
 function composerFiles() {
@@ -2282,14 +2286,20 @@ function uploadTimeoutMs(bytes) {
   return 15000 + Math.ceil(bytes / 40000) * 1000;
 }
 
+// The note is deleted before its answer leaves, so a reader that gives up early loses it. The server allows
+// a minute and one second per 16 KiB for sending, after up to UPLOAD_TIMEOUT_SECS (120 s) of handling.
+function readTimeoutMs(bytes) {
+  return 200000 + Math.ceil(bytes / 16384) * 1000;
+}
+
 function cancelledError() {
   return Object.assign(new Error('the server was changed'), { cancelled: true });
 }
 
 // Encrypt → prove (Argon2id) → upload. Shared by the chat and the WebMCP tool.
 async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
-  if (!apiPubKeyB64) await startComposeWarmup(); // first contact: signed calls need the key from /info
   const base = apiBase();
+  if (!apiPubKeyB64) await startComposeWarmup(); // first contact: signed calls need the key from /info
   const version = powContextVersion;
   const isCurrent = () => powContextVersion === version && apiBase() === base;
 
@@ -2325,6 +2335,7 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
     },
     body,
   }, uploadTimeoutMs(body.length));
+  request.catch(() => {}); // it may fail while onSolved() still runs; the next lines report it
   if (onSolved) await onSolved();
   const { response, body: result } = await request;
   if (!isCurrent()) throw cancelledError();
@@ -2333,7 +2344,7 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
   }
   if (!NID_RE.test(result.nid)) throw new Error('invalid note id from server');
   // Built here, while this server and key are certainly the ones that took the note.
-  return { nid: result.nid, url: buildHostedShareUrl(result.nid, keyB64) };
+  return { nid: result.nid, url: buildHostedShareUrl(result.nid, keyB64), localUrl: buildLocalShareUrl(result.nid, keyB64) };
 }
 
 async function sendNote({ text, files }) {
@@ -2362,7 +2373,7 @@ async function sendNote({ text, files }) {
   try {
     while (true) {
       try {
-        const { nid, url } = await createNote({
+        const links = await createNote({
           text, files, ttl,
           onProgress: (found, rounds) => reply.typing.setProgress(found, rounds),
           onSolved: async () => {
@@ -2373,7 +2384,7 @@ async function sendNote({ text, files }) {
           },
         });
         await reply.typing.hold(MIN_LINK_STATUS_MS);
-        renderLinkReply(reply, { url, nid });
+        renderLinkReply(reply, links);
         return;
       } catch (err) {
         const staleChallenge = ['invalid_challenge', 'challenge_expired'].includes(err?.code) || err?.expired;
@@ -2424,6 +2435,23 @@ async function submitComposer(event) {
   const files = composerFiles();
   if (!text.trim() && !files.length) return;
   const cmd = parseCommand(text);
+  const link = cmd?.name === '/open' ? cmd.arg : files.length ? null : sharedLinkFromText(text);
+  if (link) {
+    let url;
+    try {
+      url = openedLinkUrl(link);
+    } catch (err) {
+      addBotNotice('ERR_GENERIC', { message: String(err.message || 'error') }, 'error');
+      return; // the link stays in the composer
+    }
+    $('noteInput').value = '';
+    autosizeComposer();
+    updateCharMeter();
+    updateSendAvailability();
+    history.pushState(null, '', url);
+    await onNavigation();
+    return;
+  }
   if (cmd) {
     // Commands never consume attachments: only the command text leaves the composer.
     $('noteInput').value = '';
@@ -2432,19 +2460,6 @@ async function submitComposer(event) {
     updateCharMeter();
     updateSendAvailability();
     await runCommand(cmd);
-    return;
-  }
-  const link = files.length ? null : sharedLinkFromText(text);
-  if (link) {
-    $('noteInput').value = '';
-    autosizeComposer();
-    updateCharMeter();
-    updateSendAvailability();
-    try {
-      await openSharedLink(link);
-    } catch (err) {
-      addBotNotice('ERR_GENERIC', { message: String(err.message || 'error') }, 'error');
-    }
     return;
   }
   const bytes = plaintextByteLength(text);
@@ -2596,7 +2611,7 @@ function closeGate() {
 function cancelGate() {
   if (!isGateVisible() || viewInFlight) return;
   closeGate();
-  clearPowCache();
+  clearViewPow();
   curNid = '';
   curKey = '';
   history.replaceState(null, '', buildComposeUrl());
@@ -2637,10 +2652,9 @@ function updateRevealAvailability() {
   gate.revealBtn.disabled = viewInFlight || !(presolvedViewNonce && apiPubKeyB64 && isPowFresh(powCache.view));
 }
 
-function clearUrlKey() {
-  const cleanUrl = new URL(location.href);
-  cleanUrl.hash = '';
-  history.replaceState(null, '', cleanUrl.toString());
+// The note is gone from the server: its link must not stay in the address bar.
+function clearNoteUrl(nid) {
+  if (new URLSearchParams(location.search).get('p') === nid) history.replaceState(null, '', buildComposeUrl());
 }
 
 // The view proof is bound only to the note id, so it is solved while the recipient decides.
@@ -2662,38 +2676,32 @@ async function startPresolveView() {
   const state = { nid: curNid, version };
   presolveViewState = state;
   const stale = () => presolveViewState !== state || powContextVersion !== version || gate !== g || !isGateVisible();
-  const pending = (async () => {
-    try {
-      const init = await getPowInit('view');
-      if (stale()) return null;
-      scheduleViewPowRefresh(init.expiresAt);
-      const payloadHash = await payloadHashView(state.nid);
-      const nonce = await solvePoW({
-        challenge: init.challenge,
-        bits: init.bits,
-        rounds: init.rounds,
-        params: init.params,
-        expiresAt: init.expiresAt,
-        payloadHash,
-      }, (found, rounds) => g.typing.setProgress(found, rounds));
-      if (stale()) return null;
-      presolvedViewNonce = nonce;
-      g.typing.setStatus('STATUS_HUMAN', { done: true });
-      updateRevealAvailability();
-      return nonce;
-    } catch (err) {
-      if (presolveViewState === state && isGateVisible() && gate === g) {
-        if (err?.code === 'no_pubkey') { showNoPubkeyModal(); }
-        gateError(err, () => startPresolveView());
-      }
-      return null;
-    } finally {
-      if (presolveViewPromise === pending) presolveViewPromise = null;
-      if (presolveViewState === state) presolveViewState = null;
+  try {
+    const init = await getPowInit('view');
+    if (stale()) return;
+    scheduleViewPowRefresh(init.expiresAt);
+    const payloadHash = await payloadHashView(state.nid);
+    const nonce = await solvePoW({
+      challenge: init.challenge,
+      bits: init.bits,
+      rounds: init.rounds,
+      params: init.params,
+      expiresAt: init.expiresAt,
+      payloadHash,
+      signal: viewAbort.signal,
+    }, (found, rounds) => g.typing.setProgress(found, rounds));
+    if (stale()) return;
+    presolvedViewNonce = nonce;
+    g.typing.setStatus('STATUS_HUMAN', { done: true });
+    updateRevealAvailability();
+  } catch (err) {
+    if (presolveViewState === state && isGateVisible() && gate === g) {
+      if (err?.code === 'no_pubkey') { showNoPubkeyModal(); }
+      gateError(err, () => startPresolveView());
     }
-  })();
-
-  presolveViewPromise = pending;
+  } finally {
+    if (presolveViewState === state) presolveViewState = null;
+  }
 }
 
 async function revealNote() {
@@ -2708,7 +2716,7 @@ async function revealNote() {
   const pubkeyB64 = apiPubKeyB64;
   const base = apiBase();
   // The server deletes the note before it answers, so this answer is shown whatever happens to the
-  // settings meanwhile; only leaving the note discards it.
+  // settings or the address meanwhile.
   const isCurrent = () => gate === g && isGateVisible();
 
   viewInFlight = true;
@@ -2734,19 +2742,16 @@ async function revealNote() {
         maxResponseBytes: readLimit + 4096,
         verifyPubkeyB64: pubkeyB64,
       },
-      uploadTimeoutMs(readLimit)
+      readTimeoutMs(readLimit)
     );
 
     if (!isCurrent()) return;
-    presolvedViewNonce = null;
-    powCache.view = null;
-    clearTimeout(viewRefreshTimer);
-    viewRefreshTimer = null;
+    clearViewPow();
 
     if (response.status === 410) {
       closeGate();
       curKey = '';
-      clearUrlKey();
+      clearNoteUrl(nid);
       renderBurned();
       offerApiSwitchBack();
       return;
@@ -2761,29 +2766,32 @@ async function revealNote() {
     } catch {
       closeGate();
       curKey = '';
-      clearUrlKey();
+      clearNoteUrl(nid);
       addBotNotice('ERR_MALFORMED', null, 'error');
       offerApiSwitchBack();
       return;
     }
     if (!isCurrent()) { wipeNote(note); return; }
     curKey = '';
-    clearUrlKey();
+    clearNoteUrl(nid);
     closeGate();
     renderNote(note);
     offerApiSwitchBack();
   } catch (err) {
     if (!isCurrent()) return;
-    presolvedViewNonce = null;
-    powCache.view = null;
-    clearTimeout(viewRefreshTimer);
-    viewRefreshTimer = null;
+    clearViewPow();
+    if (apiBase() !== base) { // the server in use now must not get this note's token
+      closeGate();
+      showErrorIn(addMessage('bot'), err, route);
+      return;
+    }
     if (err?.code === 'no_pubkey') { showNoPubkeyModal(); }
     gateError(err, () => startPresolveView());
   } finally {
     viewInFlight = false;
     if (g === gate && !g.done) g.cancelBtn.disabled = false;
     updateRevealAvailability();
+    if (navigationWaiting) onNavigation();
   }
 }
 
@@ -2816,7 +2824,7 @@ async function askAboutChangedKey(signal) {
   if (!apiKeyMismatch || keyChangeAsked || signal?.aborted || base !== pageDefaultApi()) return;
   keyChangeAsked = true;
   const pubkey = await fetchApiPubkey(base, null, signal);
-  if (!pubkey || signal?.aborted || base !== apiBase() || pubkey === apiPubKeyB64) {
+  if (!normalizePubkeyB64(pubkey) || signal?.aborted || base !== apiBase() || pubkey === apiPubKeyB64) {
     keyChangeAsked = false; // nothing was shown
     return;
   }
@@ -3050,7 +3058,7 @@ async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   // new or changed keys; the next modal is the trust decision.
   const fetchedPubkey = await fetchApiPubkey(normalizedUrl, null, signal);
   if (signal?.aborted) return false;
-  if (!fetchedPubkey) {
+  if (!normalizePubkeyB64(fetchedPubkey)) {
     explainMissingPubkey(fetchedPubkey);
     return false;
   }
@@ -3106,7 +3114,7 @@ async function showPinnedApiTrustResult(url, pinnedPubkey, signal = null) {
 
   const fetchedPubkey = await fetchApiPubkey(normalizedUrl, null, signal);
   if (signal?.aborted) return false;
-  if (!fetchedPubkey) {
+  if (!normalizePubkeyB64(fetchedPubkey)) {
     explainMissingPubkey(fetchedPubkey);
     return false;
   }
@@ -3204,8 +3212,10 @@ async function showApiTrustModal({
    ══════════════════════════════════════════════════════ */
 async function route() {
   const signal = beginApiConfiguration();
-  clearPowCache();
-  clearChat();
+  clearViewPow();
+  // What the chat shows may exist nowhere else: notes that were read, links, messages not sent yet.
+  gate?.msg.remove();
+  gate = null;
   curNid = '';
   curKey = '';
   const params = new URLSearchParams(location.search);
@@ -3216,6 +3226,11 @@ async function route() {
   const rawPin = params.get('pin');
   const parsedApi = parseApiConfig(apiP || '');
   const pinP = normalizePubkeyB64(parsedApi.pubkeyB64) || normalizePubkeyB64(rawPin);
+  if (params.has('p') && !hasNote) {
+    addBotNotice('ERR_MALFORMED', null, 'error');
+    startComposeWarmup();
+    return;
+  }
   if ((rawPin && !normalizePubkeyB64(rawPin)) ||
       (parsedApi.pubkeyB64 && !normalizePubkeyB64(parsedApi.pubkeyB64)) ||
       (rawPin && parsedApi.pubkeyB64 && rawPin !== parsedApi.pubkeyB64) ||
@@ -3312,7 +3327,13 @@ function registerAgentTools(modelContext) {
   }
 }
 
-window.addEventListener('popstate', () => route());
+// The answer to a running read is the only copy of that note, so the read ends first.
+function onNavigation() {
+  navigationWaiting = viewInFlight;
+  if (!viewInFlight) return route();
+}
+
+window.addEventListener('popstate', onNavigation);
 
 /* ── Start ── */
 try {

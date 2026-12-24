@@ -116,7 +116,7 @@
   "EX_S3_T": "It proves it is not a spam robot",
   "EX_S3_D": "Argon2id with {mem} per try · {rounds} solutions ≈ {tries} tries · tied to SHA-256(ttl ‖ ciphertext)",
   "EX_S4_T": "Only the locked box goes to the server",
-  "EX_S4_D": "Kept in RAM only: ciphertext + SHA-256(view token) · every reply is signed with Ed25519",
+  "EX_S4_D": "Kept in RAM only: ciphertext + SHA-256(view token) · replies are signed with Ed25519",
   "EX_S5_T": "The key travels inside the link, after #",
   "EX_S5_D": "Browsers never send the #fragment to servers · ?p= is a random 128-bit id",
   "EX_S6_T": "Your friend opens it — exactly once",

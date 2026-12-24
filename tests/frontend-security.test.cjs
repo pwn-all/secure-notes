@@ -162,7 +162,7 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
         solvePoW = async () => 'test-nonce';
       },
       mockFetchJson: fn => { fetchJson = fn; },
-      pingApi, getPowInit, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
+      pingApi, getPowInit, onNavigation, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
       parseCommand, validatePowScheme, applyServerLimits, addFiles, cleanFileName, decodeNotePlaintext, t,
       limits: () => ({ maxPlaintextBytes, maxBlobBytes, maxFileBytes }),
       attachmentCount: () => attachments.length,
@@ -222,9 +222,32 @@ test('file notes are packed into one encrypted envelope within the server file l
   assert.deepEqual([...note.files[1].data], [104, 105]);
 
   await assert.rejects(api.encrypt('', [fakeFile('big.bin', new Uint8Array(5001))]), /too large/);
-  // A truncated or padded envelope never yields files.
-  const env = new Uint8Array([0, 0x53, 0x4e, 0x46, 1, 0, 0, 0, 2, 0x7b, 0x7d]);
-  assert.throws(() => api.decodeNotePlaintext(env), /malformed/);
+});
+
+test('an envelope from another client is unpacked, or handed over whole when it does not add up', () => {
+  const { api } = frontend();
+  const envelope = (header, rest = '') => {
+    const json = Buffer.from(typeof header === 'string' ? header : JSON.stringify(header)), length = Buffer.alloc(4);
+    length.writeUInt32BE(json.length);
+    return new Uint8Array(Buffer.concat([Buffer.from('\0SNF\x01'), length, json, Buffer.from(rest)]));
+  };
+  const file = { name: 'a.txt', type: 'text/plain', size: 1 };
+  const many = api.decodeNotePlaintext(envelope({ v: 1, text: 2, files: Array(21).fill(file) }, 'hi' + 'x'.repeat(21)));
+  assert.equal(many.text, 'hi');
+  assert.equal(many.files.length, 21, 'only the size of the header limits the number of files');
+  for (const damaged of [
+    new Uint8Array(Buffer.from('\0SNF\x01abcd')), // a raw text that merely starts like an envelope
+    envelope('{}'), envelope('nonsense'), envelope('null'),
+    envelope({ v: 1, text: 0, files: [file] }), // cut off
+    envelope({ v: 1, text: 0, files: [file] }, 'xx'), // padded
+    envelope({ v: 1, text: 0, files: [{ ...file, size: -1 }] }),
+    envelope({ v: 1, text: 0, files: [null] }),
+    envelope({ v: 1, text: 0, files: [], pad: ' '.repeat(16384) }),
+  ]) {
+    const note = api.decodeNotePlaintext(damaged);
+    assert.deepEqual([note.text, note.files.length, note.files[0].name], ['', 1, 'note.bin']);
+    assert.deepEqual([...note.files[0].data], [...damaged]);
+  }
 });
 
 test('attachments respect the operator switch and the total size limit', () => {
@@ -295,6 +318,19 @@ test('a challenge lives as long as the server says, whatever the local clock sho
     api.mockFetchJson(init(0));
     await assert.rejects(api.getPowInit('view'), /invalid expires_at/);
   }
+});
+
+test('/faq shows the figures of the server in use', async () => {
+  const { api, element } = frontend();
+  api.setApiPubKey(fixture.pubkey);
+  api.mockFetchJson(async () => ({ response: { ok: true }, body: { ok: true, server_time: 1, limits: { max_plaintext_bytes: 32768, max_blob_bytes: 49152 },
+    pow: { ...POW, rounds: 9, challenge: 'A'.repeat(32), expires_at: 151 } } }));
+  await api.getPowInit('create');
+  const shown = () => { element('chatLog').replaceChildren(); api.renderFaq().player.goTo(2); return api.chatText(); };
+  assert.match(shown(), /9 solutions/);
+  api.mockFetchJson(async () => { throw Object.assign(new Error('network error'), { network: true }); });
+  await connect(element, 'https://other.example|' + fixture.pubkey);
+  assert.doesNotMatch(shown(), /9 solutions/);
 });
 
 test('slash commands are recognised only for known names', () => {
@@ -606,6 +642,12 @@ function fakeServer({ pubkey = fixture.pubkey, blob = '', hold = {} } = {}) {
 }
 const settle = () => new Promise(resolve => setTimeout(resolve, 60));
 function deferred() { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; }
+const noteUrl = (keyB64, n = 7) => new URL('https://notes.example/?p=' + Buffer.alloc(16, n).toString('base64url') + '#' + keyB64);
+// Lets pushState and replaceState move the page, as in a browser.
+function followHistory(context) {
+  context.history.pushState = context.history.replaceState = (state, title, url) => { context.location = new URL(url); };
+}
+const button = (element, label) => element('chatLog').querySelectorAll('button').find(btn => label.test(btn.textContent));
 async function connect(element, server) { element('apiInp').value = server; await element('saveSettings').handlers.click(); }
 
 test('a note that is being opened is shown even when the settings are saved meanwhile', async () => {
@@ -632,6 +674,154 @@ test('a note that is being opened is shown even when the settings are saved mean
     assert.match(api.chatText(), /only copy/, next);
     assert.equal(calls.filter(call => call.path.endsWith('/view')).length, 1);
   }
+});
+
+test('a read waits longer than the server may take to hand the note over', async () => {
+  const { api, element, context } = frontend();
+  const note = await api.encrypt('slow line');
+  const { server } = fakeServer({ blob: note.blob });
+  let patience = 0;
+  api.mockFetchJson((url, options, timeout) => { if (url.endsWith('/view')) patience = timeout; return server(url, options); });
+  api.mockSolver();
+  api.saveTrustedApi('https://notes.example', fixture.pubkey);
+  context.location = noteUrl(note.keyB64);
+  await api.route();
+  await settle();
+  await element('revealBtn').click();
+  assert.match(api.chatText(), /slow line/);
+  const grace = Number(/DELIVERY_GRACE_SECS: u64 = (\d+);/.exec(readFileSync('src/lib.rs', 'utf8'))[1]);
+  const handling = Number(/DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = (\d+);/.exec(readFileSync('src/lib.rs', 'utf8'))[1]);
+  assert.ok(patience > 1000 * (grace + handling + 49152 / 16384), patience + ' ms');
+});
+
+test('going to another link or back while a note is being opened shows that note first', async () => {
+  for (const leave of ['paste', '/open', 'back']) {
+    const { api, element, context } = frontend();
+    followHistory(context);
+    const note = await api.encrypt('only copy');
+    const answer = deferred();
+    const { server, calls } = fakeServer({ blob: note.blob, hold: { '/view': answer.promise } });
+    api.mockFetchJson(server);
+    api.mockSolver();
+    api.saveTrustedApi('https://notes.example', fixture.pubkey);
+    context.location = noteUrl(note.keyB64);
+    await api.route();
+    await settle();
+    const reading = element('revealBtn').click();
+    await settle();
+    const other = noteUrl('A'.repeat(43), 8);
+    if (leave === 'back') {
+      context.location = new URL('https://notes.example/');
+      api.onNavigation();
+    } else {
+      element('noteInput').value = (leave === '/open' ? '/open ' : '') + other;
+      await element('composer').handlers.submit({ preventDefault() {} });
+    }
+    answer.open();
+    await reading;
+    await settle();
+    assert.match(api.chatText(), /only copy/, leave);
+    assert.equal(calls.filter(call => call.path.endsWith('/view')).length, 1);
+    assert.equal(api.isGateVisible(), leave !== 'back', 'then the other link is opened');
+    assert.equal(context.location.href, leave === 'back' ? 'https://notes.example/' : other.href);
+  }
+});
+
+test('a link that cannot be opened stays in the composer, and a damaged one is named', async () => {
+  const { api, element, context } = frontend();
+  api.disableRoutingNetwork();
+  element('noteInput').value = '/open https://notes.example/?p=short#x';
+  await element('composer').handlers.submit({ preventDefault() {} });
+  assert.match(api.chatText(), /invalid note id/);
+  assert.match(element('noteInput').value, /short/);
+  for (const damaged of [noteUrl('A'.repeat(42)), noteUrl(''), new URL('https://notes.example/?p=short#' + 'A'.repeat(43))]) {
+    element('chatLog').replaceChildren();
+    context.location = damaged;
+    await api.route();
+    assert.match(api.chatText(), /link may be damaged/, damaged.href);
+    assert.equal(api.isGateVisible(), false);
+  }
+});
+
+test('a read that fails after a server change is not repeated on the new server', async () => {
+  const { api, element, context } = frontend();
+  followHistory(context);
+  const note = await api.encrypt('still sealed');
+  const answer = deferred();
+  const { server, calls } = fakeServer({ blob: note.blob, hold: { '/view': answer.promise } });
+  let fail = true;
+  api.mockFetchJson(async (url, options) => {
+    const result = await server(url, options);
+    if (!url.endsWith('/view') || !fail) return result;
+    fail = false;
+    throw Object.assign(new Error('network error'), { network: true });
+  });
+  api.mockSolver();
+  api.saveTrustedApi('https://notes.example', fixture.pubkey);
+  context.location = noteUrl(note.keyB64);
+  await api.route();
+  await settle();
+  const reading = element('revealBtn').click();
+  await settle();
+  await connect(element, 'https://other.example|' + fixture.pubkey);
+  answer.open();
+  await reading;
+  await settle();
+  assert.equal(api.isGateVisible(), false);
+  assert.match(api.chatText(), /unreachable/);
+  await button(element, /Try again/).click();
+  await settle();
+  await element('revealBtn').click();
+  assert.match(api.chatText(), /still sealed/);
+  assert.deepEqual([...new Set(calls.filter(call => call.path.endsWith('/view')).map(call => call.origin))], ['https://notes.example']);
+});
+
+test('a message that could not be sent, or is on its way, survives opening and declining a link', async () => {
+  const { api, element, context } = frontend();
+  followHistory(context);
+  api.saveTrustedApi('https://notes.example', fixture.pubkey);
+  api.setApiPubKey(fixture.pubkey);
+  api.mockSolver();
+  const upload = deferred();
+  const { server, calls } = fakeServer({ hold: { '/api/v1/notes': upload.promise } });
+  let offline = true;
+  api.mockFetchJson((url, options) => {
+    if (offline && url.endsWith('/notes')) throw Object.assign(new Error('network error'), { network: true });
+    return server(url, options);
+  });
+  const send = () => element('composer').handlers.submit({ preventDefault() {} });
+  element('noteInput').value = 'long draft';
+  await send();
+  assert.match(api.chatText(), /unreachable/);
+  context.location = noteUrl('A'.repeat(43));
+  await api.route();
+  await settle();
+  assert.match(api.chatText(), /long draft.*unreachable.*one-time secret/s);
+  offline = false;
+  const retried = button(element, /Try again/).click();
+  await settle();
+  api.cancelGate();
+  upload.open();
+  await retried;
+  await new Promise(resolve => setTimeout(resolve, 3500));
+  assert.match(api.chatText(), /one-time link/, '"not now" concerns the received note only');
+  assert.equal(calls.filter(call => call.path === '/api/v1/notes').length, 1);
+});
+
+test('an upload that fails at once is reported in the chat only', async () => {
+  const { api, element } = frontend();
+  api.setApiPubKey(fixture.pubkey);
+  api.prepareCreate();
+  api.disableWarmup();
+  api.mockFetchJson(async () => { throw Object.assign(new Error('network error'), { network: true }); });
+  const unhandled = [];
+  const listener = reason => unhandled.push(reason);
+  process.on('unhandledRejection', listener);
+  element('noteInput').value = 'secret';
+  await element('composer').handlers.submit({ preventDefault() {} });
+  process.off('unhandledRejection', listener);
+  assert.deepEqual(unhandled, []);
+  assert.match(api.chatText(), /unreachable/);
 });
 
 test('a cancelled or failed message is kept when another draft is in the composer', async () => {
@@ -694,6 +884,92 @@ test('a first visit through an unpinned link learns the key before it prepares t
   assert.equal(element('revealBtn').disabled, false);
   assert.equal(calls.filter(call => call.path === '/info').length, 2, 'the server info shown was verified with the learned key');
   assert.equal(element('infoNotes').textContent, '7');
+});
+
+test('opening the settings during the first contact does not lose its result', async () => {
+  const { api, element, context } = frontend();
+  const answers = [deferred(), deferred()];
+  const { server } = fakeServer();
+  let asked = 0;
+  api.mockFetchJson(async (url, options) => {
+    if (url.endsWith('/info') && !api.currentPubkey()) await answers[asked++].promise;
+    return server(url, options);
+  });
+  api.mockSolver();
+  context.location = noteUrl('A'.repeat(43));
+  await api.route();
+  await element('cogBtn').handlers.click();
+  for (const answer of answers) {
+    answer.open();
+    await settle();
+  }
+  assert.equal(element('revealBtn').disabled, false);
+});
+
+test('a first message goes to the server that was chosen when it was sent, or nowhere', async () => {
+  const { api, element } = frontend();
+  const info = deferred();
+  const { server, calls } = fakeServer({ hold: { '/info': info.promise } });
+  api.mockFetchJson(server);
+  api.mockSolver();
+  const waiting = assert.rejects(api.createNote({ text: 'secret', ttl: 43200 }), err => err.cancelled === true);
+  await connect(element, 'https://other.example|' + fixture.pubkey);
+  info.open();
+  await waiting;
+  assert.ok(calls.every(call => call.path !== '/api/v1/notes'));
+
+  const fresh = frontend();
+  fresh.api.mockFetchJson(fakeServer().server);
+  fresh.api.mockSolver();
+  // Notes created during the first contact share its result.
+  assert.equal((await Promise.all(['a', 'b'].map(text => fresh.api.createNote({ text, ttl: 43200 })))).length, 2);
+});
+
+test('links name their server when the page would pick another one', async () => {
+  const config = { defaultApiUrl: 'https://remote.example' };
+  const bare = noteUrl('A'.repeat(43)).href;
+  assert.equal(frontend({ config }).api.parseSharedLink(bare).api, 'https://remote.example', 'pasted or opened, a link means the same');
+  assert.equal(frontend().api.parseSharedLink(bare).api, 'https://notes.example');
+  for (const [settings, server] of [[config, 'https://notes.example'], [config, 'https://remote.example'], [{}, 'https://notes.example']]) {
+    const { api, element, context } = frontend({ config: settings });
+    api.mockFetchJson(fakeServer().server);
+    api.mockSolver();
+    await connect(element, server + '|' + fixture.pubkey);
+    const { url } = await api.createNote({ text: 'secret', ttl: 43200 });
+    assert.equal(api.parseSharedLink(url).api, server);
+    if (new URL(url).origin !== 'https://notes.example') continue; // opens the other server's own page
+    const reader = frontend({ config: settings, href: url });
+    reader.api.mockTrust({ fetchApiPubkey: async () => fixture.pubkey, warning: async () => true, pinned: async (api, key) => key });
+    const { server: answers, calls } = fakeServer();
+    reader.api.mockFetchJson(answers);
+    await reader.api.route();
+    await settle();
+    assert.deepEqual([...new Set(calls.map(call => call.origin))], [server], JSON.stringify(settings));
+    assert.equal(url.includes('api='), settings === config, 'the usual link stays short');
+  }
+});
+
+test('a downloaded copy shows a second link for the same server', async () => {
+  const { api, element } = frontend({ href: 'file:///home/me/website/index.html' });
+  api.mockFetchJson(fakeServer().server);
+  api.mockSolver();
+  await connect(element, 'https://notes.example|' + fixture.pubkey);
+  const links = await api.createNote({ text: 'secret', ttl: 43200 });
+  await connect(element, 'https://other.example|' + fixture.pubkey);
+  api.renderLinkReply(api.addMessage('bot'), links);
+  const shown = element('chatLog').querySelectorAll('.link-text').map(node => node.textContent);
+  assert.equal(shown.length, 2);
+  assert.match(shown[0], /^https:\/\/notes\.example\/\?p=/);
+  assert.match(shown[1], /^file:.*api=https%3A%2F%2Fnotes\.example%7C/);
+});
+
+test('plain HTTP is accepted only for the addresses that the page policy lets it reach', () => {
+  const { api } = frontend();
+  const policy = readFileSync('website/index.html', 'utf8').match(/connect-src ([^;"]+)/)[1];
+  assert.deepEqual(policy.match(/http:\/\/[^\s:]+/g), ['http://localhost', 'http://127.0.0.1']);
+  const accepts = server => { try { return !!api.parseSharedLink('https://notes.example/?p=' + 'A'.repeat(22) + '&api=' + encodeURIComponent(server) + '#' + 'A'.repeat(43)); } catch { return false; } };
+  assert.deepEqual(['http://localhost:8080', 'http://127.0.0.1', 'https://[::1]', 'http://[::1]:8080', 'http://127.0.0.2', 'http://notes.example'].map(accepts),
+    [true, true, true, false, false, false]);
 });
 
 test('a server named by a link is not contacted or used before the user accepts it', async () => {
@@ -773,6 +1049,10 @@ test('a text keeps its byte order mark and may start with the envelope marker', 
     const { blob, keyB64 } = await api.encrypt(text);
     assert.deepEqual(JSON.parse(JSON.stringify(await api.decrypt(blob, keyB64))), { text, files: [] });
   }
+  // The envelope counts against the limit that the server applies to a note without files.
+  const plaintext = text => api.encrypt(text).then(({ blob }) => Buffer.from(blob, 'base64url').length - 28);
+  assert.equal(await plaintext('\0SNF\x01' + 'a'.repeat(32768 - 5 - 40)), 32768);
+  await assert.rejects(api.encrypt('\0SNF\x01' + 'a'.repeat(32768 - 5 - 39)), /exceeds/);
 });
 
 test('cancelling stops the proof-of-work worker and starts no fallback', async () => {
@@ -865,15 +1145,17 @@ test('changing the server while a note waits never sends its token to the new se
   assert.match(api.chatText(), /stays sealed/);
 });
 
-test('an accepted server that does not answer is called unreachable, not unsigned', async () => {
-  const { api, element } = frontend({ fetchImpl: async () => { throw new TypeError('offline'); } });
-  element('oNoPubkey').classList.add('hidden');
-  const connecting = connect(element, 'https://down.example');
-  await settle();
-  await element('apiConfirmAccept').handlers.click();
-  await connecting;
-  assert.match(api.chatText(), /unreachable/);
-  assert.equal(element('oNoPubkey').classList.contains('hidden'), true);
+test('an accepted server that does not answer is called unreachable or busy, not unsigned', async () => {
+  for (const [fetchImpl, message] of [[async () => { throw new TypeError('offline'); }, /unreachable/], [async () => new Response('', { status: 503 }), /server is busy/]]) {
+    const { api, element } = frontend({ fetchImpl });
+    element('oNoPubkey').classList.add('hidden');
+    const connecting = connect(element, 'https://down.example');
+    await settle();
+    await element('apiConfirmAccept').handlers.click();
+    await connecting;
+    assert.match(api.chatText(), message);
+    assert.equal(element('oNoPubkey').classList.contains('hidden'), true);
+  }
 });
 
 test('QR codes of long links match output that was decoded with an independent reader', () => {
@@ -966,18 +1248,22 @@ test('navigating away closes the previous endpoint confirmation without trusting
   assert.equal(api.currentPubkey(), fixture.pubkey);
 });
 
-test('navigation clears rendered plaintext and share links when leaving a note', async () => {
-  const { api, context } = frontend();
+test('leaving a sealed note drops its key and prompt but nothing that exists only in the chat', async () => {
+  const { api, element, context } = frontend();
   api.disableRoutingNetwork();
-  api.renderNote({ text: 'sensitive text', files: [] });
-  const reply = api.addMessage('bot');
-  api.renderLinkReply(reply, { url: 'https://notes.example/?p=x#secret-key', ttl: 43200, nid: 'x', files: [] });
-  api.setCurrentKey('secret');
-  assert.match(api.chatText(), /sensitive text/);
+  api.renderNote({ text: 'only copy', files: [] });
+  api.renderLinkReply(api.addMessage('bot'), { url: 'https://notes.example/?p=x#secret-key' });
+  context.location = noteUrl('A'.repeat(43));
+  await api.route();
+  assert.match(api.chatText(), /only copy.*#secret-key.*one-time secret/s);
   context.location = new URL('https://notes.example/');
   await api.route();
-  assert.equal(api.chatText(), '');
+  assert.match(api.chatText(), /only copy.*#secret-key/s);
+  assert.doesNotMatch(api.chatText(), /one-time secret/);
   assert.equal(api.currentKey(), '');
+  element('noteInput').value = '/clear';
+  await element('composer').handlers.submit({ preventDefault() {} });
+  assert.equal(api.chatText(), '');
 });
 
 test('an external cancellation aborts an API fetch while its body is pending', async () => {

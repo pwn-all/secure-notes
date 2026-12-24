@@ -116,7 +116,7 @@
   "EX_S3_T": "Votre navigateur prouve que vous n'êtes pas un robot de spam",
   "EX_S3_D": "Argon2id avec {mem} par essai · solutions : {rounds} · essais en moyenne : ≈ {tries} · lié à SHA-256(ttl ‖ texte chiffré)",
   "EX_S4_T": "Seule la boîte verrouillée part vers le serveur",
-  "EX_S4_D": "Uniquement en RAM : texte chiffré + SHA-256(jeton de lecture) · chaque réponse est signée avec Ed25519",
+  "EX_S4_D": "Uniquement en RAM : texte chiffré + SHA-256(jeton de lecture) · les réponses sont signées avec Ed25519",
   "EX_S5_T": "La clé voyage dans le lien, après le #",
   "EX_S5_D": "Les navigateurs n'envoient jamais le #fragment aux serveurs · ?p= est un identifiant aléatoire de 128 bits",
   "EX_S6_T": "Votre ami l'ouvre — une seule fois",
