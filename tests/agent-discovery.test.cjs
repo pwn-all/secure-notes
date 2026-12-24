@@ -43,7 +43,7 @@ test('llms.txt and the page point agents at files that exist', () => {
 // The third-party modules are replaced by stand-ins (decryption returns its input, any nonce solves the proof), so only
 // the published code itself is under test.
 const PYTHON_DRIVER = String.raw`
-import io, json, struct, sys, types
+import email.message, io, json, struct, sys, types
 def module(name, **attrs): sys.modules[name] = types.ModuleType(name); vars(sys.modules[name]).update(attrs)
 class AESGCM:
     def __init__(self, key): pass
@@ -62,14 +62,21 @@ module("cryptography.hazmat.primitives.ciphers.aead", AESGCM=AESGCM)
 exec(sys.stdin.read())
 
 calls, sent, answer, POW = [], [], {}, {"alg": "argon2id-leading-zero-bits", "bits": 4, "rounds": 2, "challenge": "A" * 32,
-                              "params": {"m_kib": 4096, "t": 1, "p": 1}}
+                              "expires_at": 1150, "params": {"m_kib": 4096, "t": 1, "p": 1, "tag_bytes": 32, "nonce_bytes": 8}}
 class Response(io.BytesIO):
     status = 200
     headers = property(lambda self: {"x-secnote-sig-v2": answer.get("signature", b64u(b"good"))})
 def urlopen(req, timeout):
     calls.append(req.full_url)
+    if timeout < 600: raise SystemExit("gives up while the server may still be reading the note")
+    if "error" in answer and "/init" not in req.full_url:
+        status, code, signature, wait = answer["error"]
+        headers = email.message.Message()
+        if signature: headers["x-secnote-sig-v2"] = b64u(signature)
+        if wait: headers["retry-after"] = wait
+        raise urllib.error.HTTPError(req.full_url, status, "", headers, io.BytesIO(json.dumps({"ok": False, "error": {"code": code}}).encode()))
     if req.data: sent.append(json.loads(req.data))
-    body = {"pubkey": "K" * 43, "pow": {**POW, **answer.get("pow", {})}, "nid": "n" * 22,
+    body = {"pubkey": "K" * 43, "pow": {**POW, **answer.get("pow", {})}, "nid": "n" * 22, "server_time": 1000,
             "blob": b64u(bytes(12) + answer.get("plain", b""))}
     return Response(json.dumps(body).encode())
 urllib.request.urlopen = urlopen
@@ -79,11 +86,15 @@ def envelope(text, files, sizes=None):
     head = json.dumps({"v": 1, "text": len(text), "files": [{"name": n, "type": "x/y", "size": s} for (n, d), s in
                        zip(files, sizes or [len(d) for n, d in files])]}).encode()
     return b"\0SNF\x01" + struct.pack(">I", len(head)) + head + text + b"".join(d for n, d in files)
-def refused(fn, kind=ValueError):
+def check(ok, *what):  # not assert: "python -O" drops those
+    if not ok: raise SystemExit("failed: " + repr(what))
+def refused(link, kind=ValueError):
     calls.clear()
-    try: fn()
-    except kind: return True
-    raise SystemExit("accepted: " + str(fn))
+    try: read(link)
+    except kind as error: return error
+    raise SystemExit("accepted: " + link)
+def not_read(link, kind=ValueError):
+    refused(link, kind); check(not any(c.endswith("/view") for c in calls), calls)
 
 png = b"\x89PNG\xff\x00"
 for plain, expected in [
@@ -92,19 +103,33 @@ for plain, expected in [
     (envelope(b"", [("a.png", png)], [99]), ("", [("note.bin", envelope(b"", [("a.png", png)], [99]))])),
 ]:
     answer["plain"] = plain
-    assert read(ORIGIN + link) == expected, read(ORIGIN + link)
+    got = read(ORIGIN + link)
+    check(got == expected, got)
 for text in ["пароль", "\0SNF\x01abcd"]:  # the second would be taken for a damaged envelope if it was sent as it is
-    assert create(text).startswith(ORIGIN + "/?p=" + "n" * 22 + "&pin=" + "K" * 43 + "#")
-    assert unpack(unb64u(sent[-1]["blob"])[12:]) == (text, []), sent[-1]
-refused(lambda: read("https://elsewhere.example" + link)); assert calls == []
-refused(lambda: read(ORIGIN + link.replace("/?", "/?api=https%3A%2F%2Felsewhere.example&"))); assert calls == []
-refused(lambda: read(ORIGIN + link.replace("n" * 22, "../info"))); assert calls == []
+    made = create(text)
+    check(made.startswith(ORIGIN + "/?p=" + "n" * 22 + "&pin=" + "K" * 43 + "#"), made)
+    check(unpack(unb64u(sent[-1]["blob"])[12:]) == (text, []), sent[-1])
+for foreign in ["https://elsewhere.example" + link, ORIGIN + link.replace("/?", "/?api=https%3A%2F%2Felsewhere.example&"),
+                ORIGIN + link.replace("n" * 22, "../info")]:
+    refused(foreign); check(calls == [], calls)
 answer["signature"] = ""
-refused(lambda: read(ORIGIN + link), RuntimeError); assert not any(c.endswith("/view") for c in calls)
+not_read(ORIGIN + link, RuntimeError)
 del answer["signature"]
-for bad in [{"alg": "other"}, {"bits": 40}, {"rounds": 10**9}, {"params": {"m_kib": 10**9, "t": 1, "p": 1}}]:
+for bad in [{"alg": "other"}, {"bits": 40}, {"rounds": 10**9}, {"params": {**POW["params"], "m_kib": 10**9}},
+            {"params": {**POW["params"], "tag_bytes": 16}}, {"params": {**POW["params"], "nonce_bytes": 16}}]:
     answer["pow"] = bad
-    refused(lambda: read(ORIGIN + link)); assert not any(c.endswith("/view") for c in calls)
+    not_read(ORIGIN + link)
+answer["pow"] = {"expires_at": 1000}
+not_read(ORIGIN + link, TimeoutError)
+del answer["pow"]
+for error, expected in [((410, "gone", b"good", None), (410, "gone", 0)), ((429, "rate_limited", b"good", "7"), (429, "rate_limited", 7)),
+                        ((503, "server_busy", None, "5"), (503, "server_busy", 5))]:
+    answer["error"] = error
+    got = refused(ORIGIN + link, ApiError).args
+    check(got == expected, got)
+for forged in [(410, "gone", None, None), (429, "rate_limited", b"bad", "7")]:
+    answer["error"] = forged
+    refused(ORIGIN + link, RuntimeError)
 print("ok")
 `;
 
@@ -114,5 +139,6 @@ test('the published Python example creates notes, reads text and files, and refu
   for (const flags of [[], ['-O']]) { // -O drops assert statements, so the checks must not rely on them
     const result = spawnSync('python3', [...flags, '-I', '-c', PYTHON_DRIVER], { input: code, encoding: 'utf8' });
     assert.equal(result.stdout.trim(), 'ok', result.stderr);
+    assert.equal(result.status, 0, result.stderr);
   }
 });

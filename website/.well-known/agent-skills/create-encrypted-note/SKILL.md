@@ -36,7 +36,7 @@ another SecNote server. The full API, limits and errors are in `ORIGIN/index.md`
 - Find `pow.rounds` distinct 8-byte nonces whose `Argon2id(password = nonce, salt, memory = params.m_kib KiB,
   passes = params.t, parallelism 1, 32-byte tag, version 0x13)` starts with `pow.bits` zero bits.
 - Send their concatenation, base64url without padding, as `nonce`. A challenge is single use: after `invalid_pow` or
-  `challenge_expired`, start again from `/init`. On HTTP 429 or 403 wait `Retry-After` seconds.
+  `challenge_expired`, start again from `/init`. On HTTP 403, 429 or 503 wait `Retry-After` seconds.
 
 ## Read a note
 
@@ -54,7 +54,7 @@ another SecNote server. The full API, limits and errors are in `ORIGIN/index.md`
 `pip install argon2-cffi cryptography`
 
 ```python
-import base64, hashlib, json, os, re, struct, urllib.parse, urllib.request
+import base64, hashlib, json, os, re, struct, time, urllib.error, urllib.parse, urllib.request
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -66,25 +66,42 @@ def unb64u(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 def need(ok, why):
     if not ok: raise ValueError(why)
 
+class ApiError(Exception): pass  # args: HTTP status, error code, seconds to wait before another try (0: none named)
+
 def call(path, body=None, pubkey=None):
     data, request_id = None if body is None else json.dumps(body).encode(), b64u(os.urandom(16))
     req = urllib.request.Request(ORIGIN + path, data=data, headers={"content-type": "application/json",
                                                                     "x-secnote-request-id": request_id})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        status, signature, raw = r.status, r.headers.get("x-secnote-sig-v2") or "", r.read()
-    if pubkey:  # raises InvalidSignature unless the holder of this key gave this answer to this request
+    try:  # giving up early loses a note that is being read: the server may take ten minutes
+        r = urllib.request.urlopen(req, timeout=700)
+    except urllib.error.HTTPError as error:
+        r = error  # has the same status, headers and body as any other answer
+    with r:
+        status, headers, raw = r.status, r.headers, r.read()
+    signature = headers.get("x-secnote-sig-v2") or ""
+    # Raises InvalidSignature unless the holder of this key gave this answer to this request. Only refusals from before
+    # the request was read (such as 429 and 503) come without a signature; "gone" never does.
+    if pubkey and (signature or status < 400 or status == 410):
         signed = "\n".join(["secnote-response-v2", req.get_method(), path, request_id,
                             b64u(hashlib.sha256(data or b"").digest()), str(status), ""]).encode() + raw
         Ed25519PublicKey.from_public_bytes(unb64u(pubkey)).verify(unb64u(signature), signed)
+    if status >= 400:
+        try: code = json.loads(raw)["error"]["code"]
+        except (ValueError, KeyError, TypeError): code = "unknown"
+        wait = headers.get("retry-after") or ""
+        raise ApiError(status, code, int(wait) if wait.isdecimal() else 0)
     return json.loads(raw)
 
-def solve(pow, payload_hash):
-    p = pow["params"]
+def solve(init, payload_hash):
+    pow = init["pow"]; p = pow["params"]
+    deadline = time.monotonic() + pow["expires_at"] - init["server_time"]
     need(pow["alg"] == "argon2id-leading-zero-bits" and 1 <= pow["bits"] <= 12 and 1 <= pow["rounds"] <= 16
-         and p["p"] == 1 and 8 <= p["m_kib"] <= 65536 and 1 <= p["t"] <= 8, "unsupported proof of work")
+         and p["p"] == 1 and 8 <= p["m_kib"] <= 65536 and 1 <= p["t"] <= 8
+         and p["tag_bytes"] == 32 and p["nonce_bytes"] == 8, "unsupported proof of work")
     salt = hashlib.sha256(b"secnote-pow-argon2id-v1" + unb64u(pow["challenge"]) + payload_hash).digest()
     found, n = [], 0
     while len(found) < pow["rounds"]:
+        if time.monotonic() >= deadline: raise TimeoutError("the challenge expired: start again")
         nonce = struct.pack("<Q", n); n += 1
         tag = hash_secret_raw(nonce, salt, time_cost=p["t"], memory_cost=p["m_kib"],
                               parallelism=1, hash_len=32, type=Type.ID, version=19)
@@ -104,7 +121,7 @@ def create(text, ttl=86400):
     init = call("/api/v1/init?scope=create", pubkey=pubkey)
     key, iv = os.urandom(32), os.urandom(12)
     blob = b64u(iv + AESGCM(key).encrypt(iv, pack(text), None))
-    nonce = solve(init["pow"], hashlib.sha256(struct.pack(">Q", ttl) + blob.encode()).digest())
+    nonce = solve(init, hashlib.sha256(struct.pack(">Q", ttl) + blob.encode()).digest())
     note = call("/api/v1/notes", {"alg": "aes-256-gcm", "challenge": init["pow"]["challenge"], "nonce": nonce, "ttl": ttl,
                                   "blob": blob, "view_token": b64u(hashlib.sha256(key).digest())}, pubkey)
     return f"{ORIGIN}/?p={note['nid']}&pin={pubkey}#{b64u(key)}"
@@ -135,7 +152,7 @@ def read(link):  # -> (text, [(file name, bytes), ...])
     need(re.fullmatch(r"[A-Za-z0-9_-]{22}", nid) and len(key) == 32, "damaged link")
     pubkey = query.get("pin") or api_key or call("/info")["pubkey"]
     init = call("/api/v1/init?scope=view", pubkey=pubkey)
-    nonce = solve(init["pow"], hashlib.sha256(b"view:" + nid.encode()).digest())
+    nonce = solve(init, hashlib.sha256(b"view:" + nid.encode()).digest())
     note = call(f"/api/v1/notes/{nid}/view", {"challenge": init["pow"]["challenge"], "nonce": nonce,
                                               "view_token": b64u(hashlib.sha256(key).digest())}, pubkey)
     raw = unb64u(note["blob"])

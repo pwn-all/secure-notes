@@ -6,7 +6,7 @@
       "type": "skill-md",
       "description": "Share a password, API key, token or other secret as a SecNote one-time link that is encrypted on the client and destroyed after its first read, instead of pasting the secret into a chat, ticket or e-mail. Also reads (and thereby destroys) a note from a SecNote link.",
       "url": "/.well-known/agent-skills/create-encrypted-note/SKILL.md",
-      "digest": "sha256:3bde6fbf44b09a79188e7654a06344b563a7445898f7095e53a9007589567d88"
+      "digest": "sha256:ed35231107c5da8156cedf944d57e15c239f8a6bfaf06f1bc479d42104bfad06"
     }
   ]
 }
