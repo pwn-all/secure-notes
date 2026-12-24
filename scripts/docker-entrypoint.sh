@@ -3,13 +3,15 @@ set -euo pipefail
 umask 077
 
 readonly APP_UID=65532 APP_GID=65532 RUNTIME_TLS_DIR=/run/secnote
+readonly RUNTIME_TLS="${RUNTIME_TLS_DIR}/tls.pem"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
-# Unexpired, with its own key, and not a Let's Encrypt test certificate unless that is what was asked for.
+# Unexpired, for this domain, with its own key, and not a Let's Encrypt test certificate unless that is what was asked for.
 usable_certificate() {
   local public
   openssl x509 -noout -checkend 0 -in "$TLS_CERT_PATH" >/dev/null 2>&1 || return 1
+  [[ "$(openssl x509 -noout -checkhost "$DOMAIN" -in "$TLS_CERT_PATH")" == *"does match"* ]] || return 1
   public="$(openssl pkey -pubout -in "$TLS_KEY_PATH" 2>/dev/null)" || return 1
   [[ "$(openssl x509 -noout -pubkey -in "$TLS_CERT_PATH")" == "$public" ]] || return 1
   [[ "${LETSENCRYPT_STAGING:-0}" == 1 || "$(openssl x509 -noout -issuer -in "$TLS_CERT_PATH")" != *STAGING* ]]
@@ -58,19 +60,18 @@ if [[ "$current_uid" != 0 ]]; then
   exec ./secure_notes
 fi
 
-# Keep original ACME material root-only. The server reads private copies through
-# its dedicated primary group, without gaining permission to alter the files.
+# Keep original ACME material root-only. The server reads a private copy through
+# its dedicated primary group, without gaining permission to alter it.
 [[ ! -L "$RUNTIME_TLS_DIR" ]] || fail "runtime TLS directory must not be a symlink"
 install -d -o 0 -g "$APP_GID" -m 0750 "$RUNTIME_TLS_DIR"
-temporary_tls="$(mktemp -d "${RUNTIME_TLS_DIR}/.tls.XXXXXX")"
-trap 'rm -rf -- "$temporary_tls"' EXIT
-install -o 0 -g "$APP_GID" -m 0640 -- "$TLS_CERT_PATH" "${temporary_tls}/fullchain.pem"
-install -o 0 -g "$APP_GID" -m 0640 -- "$TLS_KEY_PATH" "${temporary_tls}/privkey.pem"
-# Stage both files before replacing either; reload is signaled only after both
-# copies are installed. A bad PEM pair is rejected by the server's atomic reload.
-mv -f -- "${temporary_tls}/fullchain.pem" "${RUNTIME_TLS_DIR}/fullchain.pem"
-mv -f -- "${temporary_tls}/privkey.pem" "${RUNTIME_TLS_DIR}/privkey.pem"
-rm -rf -- "$temporary_tls"
+temporary_tls="$(mktemp "${RUNTIME_TLS_DIR}/.tls.XXXXXX")"
+trap 'rm -f -- "$temporary_tls"' EXIT
+# One file for both: a certificate never stands beside the key of another one, even when a refresh is cut off
+# or two run at once. A bad pair is rejected by the server's atomic reload.
+{ cat -- "$TLS_CERT_PATH"; echo; cat -- "$TLS_KEY_PATH"; } > "$temporary_tls"
+chown "0:$APP_GID" "$temporary_tls"
+chmod 0640 "$temporary_tls"
+mv -f -- "$temporary_tls" "$RUNTIME_TLS"
 trap - EXIT
 
 if [[ "$mode" == "--reload-tls" ]]; then
@@ -79,8 +80,7 @@ if [[ "$mode" == "--reload-tls" ]]; then
   exit 0
 fi
 
-export TLS_CERT_PATH="${RUNTIME_TLS_DIR}/fullchain.pem"
-export TLS_KEY_PATH="${RUNTIME_TLS_DIR}/privkey.pem"
+export TLS_CERT_PATH="$RUNTIME_TLS" TLS_KEY_PATH="$RUNTIME_TLS"
 
 needs_bind_cap=0
 for bind_addr in "${HTTP_BIND_ADDR:-0.0.0.0:80}" "${HTTPS_BIND_ADDR:-${BIND_ADDR:-0.0.0.0:443}}"; do

@@ -27,10 +27,11 @@ LETSENCRYPT_DIR="${LETSENCRYPT_DIR:-/etc/letsencrypt/live}"
 CERT_PATH="${LETSENCRYPT_DIR}/${DOMAIN}/fullchain.pem"
 KEY_PATH="${LETSENCRYPT_DIR}/${DOMAIN}/privkey.pem"
 
-# Unexpired, with its own key, and not a Let's Encrypt test certificate unless that is what was asked for.
+# Unexpired, for this domain, with its own key, and not a Let's Encrypt test certificate unless that is what was asked for.
 usable_certificate() {
   local public
   openssl x509 -noout -checkend 0 -in "${CERT_PATH}" >/dev/null 2>&1 || return 1
+  [[ "$(openssl x509 -noout -checkhost "${DOMAIN}" -in "${CERT_PATH}")" == *"does match"* ]] || return 1
   public="$(openssl pkey -pubout -in "${KEY_PATH}" 2>/dev/null)" || return 1
   [[ "$(openssl x509 -noout -pubkey -in "${CERT_PATH}")" == "$public" ]] || return 1
   [[ "${LETSENCRYPT_STAGING:-0}" == "1" || "$(openssl x509 -noout -issuer -in "${CERT_PATH}")" != *STAGING* ]]
@@ -142,8 +143,14 @@ public_host="$(env_value PUBLIC_HOST)"
 [[ "${public_host,,}" =~ ^"${DOMAIN,,}":[0-9]+$ ]] || set_env_var "PUBLIC_HOST" "${DOMAIN}"
 
 # Without a stored key every restart makes a new one, which returning browsers refuse.
-if [[ -z "${SIGNING_KEY:-}" && -z "$(env_value SIGNING_KEY)" ]]; then
-  set_env_var "SIGNING_KEY" "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+stored_key="${SIGNING_KEY:-}$(env_value SIGNING_KEY)"
+if [[ -z "${stored_key//[[:space:]]/}" ]]; then
+  signing_key="$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')" || signing_key=""
+  if [[ ! "$signing_key" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+    echo "Could not generate a signing key; set SIGNING_KEY in ${ENV_FILE} before starting the server."
+    exit 1
+  fi
+  set_env_var "SIGNING_KEY" "$signing_key"
   echo "A new signing key was stored in ${ENV_FILE}. Back it up privately and never share it."
 fi
 

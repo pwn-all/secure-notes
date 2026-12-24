@@ -27,11 +27,15 @@ function harness() {
   const bashEnv = join(directory, 'mock-env.sh');
   writeFileSync(bashEnv, `
 id() { if [[ "$*" == -u ]]; then printf '%s\\n' "\${FAKE_UID:-0}"; else command id "$@"; fi; }
-cat() { if [[ "$1" == /proc/1/comm ]]; then printf '%s\\n' "\${FAKE_PID1_COMM:-secure_notes}"; else command cat "$@"; fi; }
+cat() {
+  if [[ "$1" == /proc/1/comm ]]; then printf '%s\\n' "\${FAKE_PID1_COMM:-secure_notes}"; return; fi
+  if [[ "\${FAKE_KEY_COPY_FAILURE:-0}" == 1 && "$*" == *privkey.pem* ]]; then return 73; fi
+  command cat "$@"
+}
+chown() { printf 'chown:%s\\n' "$*" >> "$HARNESS_LOG"; }
 kill() { printf 'kill:%s\\n' "$*" >> "$HARNESS_LOG"; }
 install() {
   printf 'install:%s\\n' "$*" >> "$HARNESS_LOG"
-  if [[ "\${FAKE_KEY_COPY_FAILURE:-0}" == 1 && "$*" == *privkey.pem* ]]; then return 73; fi
   local args=()
   while (( $# )); do
     case "$1" in -o|-g) shift 2;; *) args+=("$1"); shift;; esac
@@ -60,13 +64,14 @@ printf 'server:%s|%s|%s\\n' "$TLS_CERT_PATH" "$TLS_KEY_PATH" "\${PUBLIC_HOST:-}"
   for (const key of ['DOMAIN', 'EMAIL', 'HTTP_BIND_ADDR', 'HTTPS_BIND_ADDR', 'BIND_ADDR', 'LETSENCRYPT_STAGING', 'PUBLIC_HOST']) delete baseEnv[key];
   return {
     directory, runtime, sources,
+    served() { return readFileSync(join(runtime, 'tls.pem'), 'utf8'); },
     run(env = {}, args = []) { return spawnSync('bash', [script, ...args], { cwd: directory, env: { ...baseEnv, ...env }, encoding: 'utf8' }); },
     log() { return readFileSync(log, 'utf8'); },
     dispose() { rmSync(directory, { recursive: true, force: true }); },
   };
 }
 
-test('root entrypoint keeps only low-port capability and exposes private TLS copies to dedicated UID', () => {
+test('root entrypoint keeps only low-port capability and exposes a private TLS copy to dedicated UID', () => {
   const h = harness();
   try {
     const result = h.run();
@@ -75,13 +80,13 @@ test('root entrypoint keeps only low-port capability and exposes private TLS cop
     assert.match(log, /setpriv:--reuid=65532 --regid=65532 --clear-groups/);
     for (const option of ['bounding-set', 'inh-caps', 'ambient-caps']) assert.ok(log.includes('--' + option + '=-all,+net_bind_service'));
     assert.ok(log.includes('--no-new-privs ./secure_notes'));
-    assert.ok(log.includes('server:' + join(h.runtime, 'fullchain.pem') + '|' + join(h.runtime, 'privkey.pem')));
+    assert.ok(log.includes('server:' + join(h.runtime, 'tls.pem') + '|' + join(h.runtime, 'tls.pem')));
     assert.ok(log.includes('install:-d -o 0 -g 65532 -m 0750'));
-    assert.ok(log.includes('install:-o 0 -g 65532 -m 0640'));
+    assert.ok(log.includes('chown:0:65532 '));
     assert.equal(statSync(h.runtime).mode & 0o777, 0o750);
-    assert.equal(statSync(join(h.runtime, 'privkey.pem')).mode & 0o777, 0o640);
-    assert.equal(readFileSync(join(h.runtime, 'privkey.pem'), 'utf8'), 'test private key');
-    assert.deepEqual(readdirSync(h.runtime).sort(), ['fullchain.pem', 'privkey.pem']);
+    assert.equal(statSync(join(h.runtime, 'tls.pem')).mode & 0o777, 0o640);
+    assert.equal(h.served(), 'test certificate\ntest private key');
+    assert.deepEqual(readdirSync(h.runtime), ['tls.pem']);
   } finally { h.dispose(); }
 });
 
@@ -130,7 +135,7 @@ test('automatic TLS setup passes staging safely and drops privileges before exec
   } finally { h.dispose(); }
 });
 
-test('a certificate that cannot be served never replaces the copies in use, whatever certbot reports', () => {
+test('a certificate that cannot be served never replaces the copy in use, whatever certbot reports', () => {
   const h = harness();
   try {
     const working = certificate('Test CA'), staging = certificate("(STAGING) Let's Encrypt");
@@ -143,13 +148,13 @@ test('a certificate that cannot be served never replaces the copies in use, what
     assert.equal(h.run({ ...AUTOMATIC, CERTBOT_FAILS: '1', LETSENCRYPT_STAGING: '1' }).status, 0);
     put(h.sources, working);
     assert.equal(h.run(AUTOMATIC).status, 0);
-    for (const unusable of [certificate('Test CA', { expired: true }), staging, { ...working, cert: 'no certificate' }, { ...working, key: staging.key }, { ...working, key: '' }]) {
+    for (const unusable of [certificate('Test CA', { expired: true }), certificate('Test CA', { host: 'other.test' }), staging, { ...working, cert: 'no certificate' }, { ...working, key: staging.key }, { ...working, key: '' }]) {
       put(h.sources, unusable);
       for (const [fails, args] of [['0', []], ['1', []], ['0', ['--reload-tls']]]) {
         const stopped = h.run({ ...AUTOMATIC, CERTBOT_FAILS: fails }, args);
         assert.equal(stopped.status, 1);
         assert.match(stopped.stderr, /no usable certificate with its key for example\.test/);
-        assert.equal(readFileSync(join(h.runtime, 'fullchain.pem'), 'utf8'), working.cert);
+        assert.equal(h.served(), working.cert + '\n' + working.key);
       }
     }
     assert.ok(!h.log().includes('kill:'));
@@ -166,14 +171,13 @@ test('switching from the staging CA to production replaces the test certificate'
     assert.ok(!h.log().includes('--force-renewal'));
     assert.equal(h.run({ ...AUTOMATIC, ISSUED: issued }).status, 0);
     assert.equal(h.log().split('--force-renewal').length - 1, 1);
-    assert.equal(readFileSync(join(h.runtime, 'fullchain.pem'), 'utf8'), real.cert);
-    assert.equal(readFileSync(join(h.runtime, 'privkey.pem'), 'utf8'), real.key);
+    assert.equal(h.served(), real.cert + '\n' + real.key);
     h.run(AUTOMATIC);
     assert.equal(h.log().split('--force-renewal').length - 1, 1, 'a working certificate is kept');
   } finally { h.dispose(); }
 });
 
-test('TLS refresh replaces both runtime copies before signaling the existing PID 1', () => {
+test('TLS refresh replaces certificate and key together before signaling the existing PID 1', () => {
   const h = harness();
   try {
     assert.equal(h.run().status, 0);
@@ -181,8 +185,7 @@ test('TLS refresh replaces both runtime copies before signaling the existing PID
     writeFileSync(join(h.sources, 'privkey.pem'), 'renewed private key');
     const result = h.run({}, ['--reload-tls']);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(readFileSync(join(h.runtime, 'fullchain.pem'), 'utf8'), 'renewed certificate');
-    assert.equal(readFileSync(join(h.runtime, 'privkey.pem'), 'utf8'), 'renewed private key');
+    assert.equal(h.served(), 'renewed certificate\nrenewed private key');
     assert.match(h.log(), /kill:-HUP 1/);
     assert.equal(h.log().split('server:').length - 1, 1);
     assert.equal(h.log().split('setpriv:').length - 1, 1);
@@ -192,16 +195,15 @@ test('TLS refresh replaces both runtime copies before signaling the existing PID
   } finally { h.dispose(); }
 });
 
-test('TLS copy failure leaves prior copies and running server untouched', () => {
+test('TLS copy failure leaves the prior copy and running server untouched', () => {
   const h = harness();
   try {
     assert.equal(h.run().status, 0);
     writeFileSync(join(h.sources, 'fullchain.pem'), 'renewed certificate');
     const result = h.run({ FAKE_KEY_COPY_FAILURE: '1' }, ['--reload-tls']);
     assert.equal(result.status, 73);
-    assert.equal(readFileSync(join(h.runtime, 'fullchain.pem'), 'utf8'), 'test certificate');
-    assert.equal(readFileSync(join(h.runtime, 'privkey.pem'), 'utf8'), 'test private key');
-    assert.deepEqual(readdirSync(h.runtime).sort(), ['fullchain.pem', 'privkey.pem']);
+    assert.equal(h.served(), 'test certificate\ntest private key');
+    assert.deepEqual(readdirSync(h.runtime), ['tls.pem']);
     assert.ok(!h.log().includes('kill:'));
   } finally { h.dispose(); }
 });
