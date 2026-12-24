@@ -5,7 +5,7 @@ const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const vm = require('node:vm');
-const { webcrypto } = require('node:crypto');
+const { createHash, webcrypto } = require('node:crypto');
 const fixture = require('./fixtures/signed-response.json');
 
 const POW = { alg: 'argon2id-leading-zero-bits', bits: 4, rounds: 4, params: { m_kib: 4096, t: 1, p: 1, tag_bytes: 32, nonce_bytes: 8 } };
@@ -117,7 +117,7 @@ function makeDom() {
   return { document, element };
 }
 
-function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example/', config = {} } = {}) {
+function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example/', config = {}, globals = {} } = {}) {
   const { document, element } = makeDom();
   const storage = new Map();
   const context = {
@@ -129,15 +129,20 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
     navigator: { languages, clipboard: { writeText: async () => {} } },
     history: { replaceState() {}, pushState() {} },
     URL, URLSearchParams, Headers, Response, Blob, TextEncoder, TextDecoder, Uint8Array, DataView,
-    AbortController, crypto: webcrypto, atob, btoa, setTimeout, clearTimeout,
+    AbortController, crypto: webcrypto, atob, btoa, clearTimeout,
+    // A challenge refresh is due minutes later: it must not keep the test process alive.
+    setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); if (ms > 10000) timer.unref(); return timer; },
     requestAnimationFrame() {}, fetch: fetchImpl || (async () => { throw new Error('unexpected network request'); }),
+    ...globals,
   };
   const source = readFileSync('website/app.js', 'utf8');
   const boundary = source.indexOf("window.addEventListener('popstate'");
   assert.ok(boundary > 0);
   vm.runInNewContext(source.slice(0, boundary) + `
     window.security = { encrypt, decrypt, fromb64u, fetchJson, verifyResponseSignature, parseSharedLink, route,
-      saveTrustedApi, getTrustedPubkey, getTrustedApis, showApiConfirmModal, setApiPubKey,
+      saveTrustedApi, getTrustedPubkey, getTrustedApis, showApiConfirmModal, setApiPubKey: key => useApi(apiUrl, key),
+      startComposeWarmup: () => startComposeWarmup(), createNote, solvePoW: (...args) => solvePoW(...args), clearPowCache, cancelledError, sendNote,
+      mockSolver: () => { solvePoW = async () => 'test-nonce'; },
       showApiTrustModal, showPinnedApiTrustResult: (...args) => showPinnedApiTrustResult(...args), currentNote: () => ({ nid: curNid, key: curKey }),
       currentPubkey: () => apiPubKeyB64,
       mockTrust: (hooks) => {
@@ -496,7 +501,7 @@ test('a pasted share link opens the note instead of being encrypted as a new sec
   api.disableRoutingNetwork();
   api.saveTrustedApi('https://notes.example', fixture.pubkey);
   let pinned = 0;
-  api.mockTrust({ fetchApiPubkey: async () => fixture.pubkey, warning: async () => true, pinned: async () => { pinned++; return true; } });
+  api.mockTrust({ fetchApiPubkey: async () => fixture.pubkey, warning: async () => true, pinned: async (url, key) => { pinned++; return key; } });
   let fetched = false;
   api.mockFetchJson(async () => { fetched = true; throw new Error('a pasted link must not be sent as a note'); });
   const nid = Buffer.alloc(16, 5).toString('base64url');
@@ -519,7 +524,7 @@ test('after a note from another server the user is offered their own server back
   api.disableRoutingNetwork();
   api.saveTrustedApi('https://notes.example', fixture.pubkey);
   const otherKey = Buffer.alloc(32, 9).toString('base64url');
-  api.mockTrust({ fetchApiPubkey: async () => otherKey, warning: async () => true, pinned: async (url, key) => { api.setApiPubKey(key); return true; } });
+  api.mockTrust({ fetchApiPubkey: async () => otherKey, warning: async () => true, pinned: async (url, key) => key });
   const nid = Buffer.alloc(16, 7).toString('base64url');
   context.location = new URL('https://notes.example/?api=' + encodeURIComponent('https://other.example|' + otherKey) + '&p=' + nid + '#' + Buffer.alloc(32, 8).toString('base64url'));
   await api.route();
@@ -544,6 +549,7 @@ test('refusing the server or key of a shared link leaves the user on their own s
     const pinged = [];
     api.recordWarmup(url => pinged.push(url));
     api.saveTrustedApi('https://notes.example', fixture.pubkey);
+    api.setApiPubKey(fixture.pubkey);
     api.mockTrust({ fetchApiPubkey: async () => attacker, warning: async () => false, pinned: async () => false });
     context.location = new URL('https://notes.example/?' + query + '#' + key);
     await api.route();
@@ -571,8 +577,260 @@ test('a pin that differs from the trusted key is shown as a changed key and save
     await api.pingApi('https://notes.example');
     assert.equal(api.getTrustedPubkey('https://notes.example'), fixture.pubkey, 'a ping behind the dialog must not save the key');
     await element(accept ? 'apiTrustAccept' : 'apiTrustReject').handlers.click();
-    assert.equal(await pending, accept);
+    assert.equal(await pending, accept ? attacker : false);
     assert.equal(api.getTrustedPubkey('https://notes.example'), accept ? attacker : fixture.pubkey);
+  }
+});
+
+// Answers /info, /init, create and view like a server; `hold` delays the answer of matching calls.
+function fakeServer({ pubkey = fixture.pubkey, blob = '', hold = {} } = {}) {
+  const calls = [];
+  let challenges = 0;
+  const server = async (url, options = {}) => {
+    const { origin, pathname, search } = new URL(url);
+    calls.push({ origin, path: pathname + search, body: options.body && JSON.parse(options.body), signed: options.allowUnsigned !== true });
+    const wait = Object.keys(hold).find(part => (pathname + search).includes(part));
+    if (wait) await hold[wait];
+    const now = Math.floor(Date.now() / 1000);
+    const limits = { max_plaintext_bytes: 32768, max_blob_bytes: 49152, max_file_bytes: 0 };
+    let body = { ok: true, pubkey, notes: 7, ...limits };
+    if (pathname === '/api/v1/init') {
+      const challenge = Buffer.alloc(24, ++challenges).toString('base64url');
+      body = { ok: true, server_time: now, limits, pow: { ...POW, challenge, expires_at: now + 150 } };
+    } else if (pathname === '/api/v1/notes') body = { ok: true, nid: Buffer.alloc(16, challenges).toString('base64url') };
+    else if (pathname.endsWith('/view')) body = { ok: true, blob };
+    return { response: { ok: true, status: 200 }, body };
+  };
+  return { server, calls };
+}
+const settle = () => new Promise(resolve => setTimeout(resolve, 60));
+function deferred() { let open; const promise = new Promise(resolve => { open = resolve; }); return { promise, open }; }
+async function connect(element, server) { element('apiInp').value = server; await element('saveSettings').handlers.click(); }
+
+test('a note that is being opened is shown even when the settings are saved meanwhile', async () => {
+  for (const next of ['https://notes.example', 'https://external.example|' + Buffer.alloc(32, 9).toString('base64url')]) {
+    const { api, element, context } = frontend();
+    const note = await api.encrypt('only copy');
+    const answer = deferred();
+    const { server, calls } = fakeServer({ blob: note.blob, hold: { '/view': answer.promise } });
+    api.mockFetchJson(server);
+    api.mockSolver();
+    api.saveTrustedApi('https://notes.example', fixture.pubkey);
+    context.location = new URL('https://notes.example/?p=' + Buffer.alloc(16, 7).toString('base64url') + '#' + note.keyB64);
+    await api.route();
+    await settle();
+    assert.equal(element('revealBtn').disabled, false);
+    const reading = element('revealBtn').click();
+    await settle();
+    await connect(element, next);
+    await element('noteInput').handlers.focus();
+    element('noteInput').value = '/clear';
+    await element('composer').handlers.submit({ preventDefault() {} });
+    answer.open();
+    await reading;
+    assert.match(api.chatText(), /only copy/, next);
+    assert.equal(calls.filter(call => call.path.endsWith('/view')).length, 1);
+  }
+});
+
+test('a cancelled or failed message is kept when another draft is in the composer', async () => {
+  const { api, element } = frontend();
+  api.setApiPubKey(fixture.pubkey);
+  api.mockSolver();
+  const upload = deferred();
+  const { server } = fakeServer({ hold: { '/api/v1/notes': upload.promise } });
+  api.mockFetchJson(server);
+  element('noteInput').value = 'first draft';
+  const sending = element('composer').handlers.submit({ preventDefault() {} });
+  await settle();
+  element('noteInput').value = 'second draft';
+  await connect(element, 'https://external.example|' + fixture.pubkey);
+  upload.open();
+  await sending;
+  assert.equal(element('noteInput').value, 'second draft');
+  assert.match(api.chatText(), /first draft/, 'the unsent message stays in the chat');
+  const retry = element('chatLog').querySelectorAll('button').find(btn => /Try again/.test(btn.textContent));
+  // While something else is being sent, "try again" must not drop the message.
+  const other = deferred();
+  api.mockCreateNote(() => other.promise);
+  const busy = api.sendNote({ text: 'other', files: [] });
+  await retry.click();
+  assert.match(api.chatText(), /first draft/);
+  other.open({ nid: 'x', url: 'https://external.example/?p=x#k' });
+  await busy;
+});
+
+test('the link names the server that took the note even when the server changes before it is shown', async () => {
+  const { api, element } = frontend();
+  api.setApiPubKey(fixture.pubkey);
+  api.mockSolver();
+  const { server } = fakeServer();
+  api.mockFetchJson(async (url, options) => {
+    const result = await server(url, options);
+    if (new URL(url).pathname === '/api/v1/notes') setTimeout(() => connect(element, 'https://other.example|' + Buffer.alloc(32, 9).toString('base64url')), 1800);
+    return result;
+  });
+  element('noteInput').value = 'secret';
+  await element('composer').handlers.submit({ preventDefault() {} });
+  assert.equal(element('serverHost').textContent, 'other.example', 'the server changed while the link was on its way');
+  assert.match(api.chatText(), new RegExp('https://notes\\.example/\\?p=[\\w-]{22}&pin=' + fixture.pubkey));
+});
+
+test('a first visit through an unpinned link learns the key before it prepares the read', async () => {
+  const { api, element, context } = frontend();
+  const info = deferred();
+  const { server, calls } = fakeServer({ hold: { '/info': info.promise } });
+  api.mockFetchJson(server);
+  api.mockSolver();
+  context.location = new URL('https://notes.example/?p=' + Buffer.alloc(16, 7).toString('base64url') + '#' + Buffer.alloc(32, 8).toString('base64url'));
+  await api.route();
+  await settle();
+  assert.deepEqual(calls.map(call => call.path), ['/info'], 'nothing signed is requested without a key');
+  assert.notEqual(element('infoNotes').textContent, '7');
+  info.open();
+  await settle();
+  assert.equal(api.currentPubkey(), fixture.pubkey);
+  assert.equal(element('revealBtn').disabled, false);
+  assert.equal(calls.filter(call => call.path === '/info').length, 2, 'the server info shown was verified with the learned key');
+  assert.equal(element('infoNotes').textContent, '7');
+});
+
+test('a server named by a link is not contacted or used before the user accepts it', async () => {
+  const { api, element, context } = frontend();
+  const { server, calls } = fakeServer();
+  api.mockFetchJson(server);
+  api.mockSolver();
+  api.saveTrustedApi('https://notes.example', fixture.pubkey);
+  context.location = new URL('https://notes.example/?api=' + encodeURIComponent('https://evil.example') + '&p=' + Buffer.alloc(16, 7).toString('base64url') + '#' + Buffer.alloc(32, 8).toString('base64url'));
+  const routing = api.route();
+  await settle();
+  assert.equal(element('serverHost').textContent, 'notes.example');
+  await api.startComposeWarmup();
+  await element('apiConfirmReject').handlers.click();
+  await routing;
+  await settle();
+  assert.deepEqual([...new Set(calls.map(call => call.origin))], ['https://notes.example']);
+  assert.ok(calls.every(call => !call.path.endsWith('/view') && !call.path.includes('scope=view')), 'the note is not looked up on another server');
+  assert.match(api.chatText(), /was not trusted/);
+});
+
+test('refusing an unpinned server in a link keeps the saved server', async () => {
+  const { api, element, context, storage } = frontend();
+  const mine = Buffer.alloc(32, 9).toString('base64url');
+  api.mockFetchJson(fakeServer({ pubkey: mine }).server);
+  await connect(element, 'https://mine.example|' + mine);
+  context.location = new URL('https://notes.example/?api=' + encodeURIComponent('https://evil.example'));
+  const routing = api.route();
+  await settle();
+  await element('apiConfirmReject').handlers.click();
+  await routing;
+  assert.equal(storage.get('sn_api'), 'https://mine.example');
+  assert.equal(element('serverHost').textContent, 'mine.example');
+  assert.equal(api.currentPubkey(), mine);
+});
+
+test('switching away from an external server and back restores its own key', async () => {
+  const { api, element } = frontend();
+  const external = Buffer.alloc(32, 9).toString('base64url');
+  api.saveTrustedApi('https://notes.example', fixture.pubkey);
+  api.setApiPubKey(fixture.pubkey);
+  let own;
+  api.mockFetchJson(async (url, options) => {
+    const isOwn = new URL(url).hostname === 'notes.example';
+    if (isOwn) await own.promise;
+    return fakeServer({ pubkey: isOwn ? fixture.pubkey : external }).server(url, options);
+  });
+  await connect(element, 'https://external.example|' + external);
+  await settle();
+  assert.equal(element('infoPubKey').textContent, external);
+  own = deferred();
+  await connect(element, 'https://notes.example');
+  assert.equal(api.currentPubkey(), fixture.pubkey);
+  assert.equal(element('infoPubKey').textContent, '—', 'nothing of the previous server stays in the panel');
+  own.open();
+  await settle();
+  await connect(element, 'https://external.example');
+  assert.equal(element('serverHost').textContent, 'external.example');
+  assert.equal(api.currentPubkey(), external);
+});
+
+test('notes created at the same time never share a challenge', async () => {
+  const { api } = frontend();
+  api.setApiPubKey(fixture.pubkey);
+  const { server, calls } = fakeServer();
+  api.mockFetchJson(server);
+  api.mockSolver();
+  await api.startComposeWarmup();
+  const links = await Promise.all(['a', 'b', 'c'].map(text => api.createNote({ text, ttl: 43200 })));
+  assert.equal(new Set(calls.filter(call => call.body).map(call => call.body.challenge)).size, 3);
+  assert.equal(links.length, 3);
+});
+
+test('a text keeps its byte order mark and may start with the envelope marker', async () => {
+  const { api } = frontend();
+  for (const text of ['\ufeffwith a mark', '\0SNF\x01 looks like an envelope', '\0SNF\x01']) {
+    const { blob, keyB64 } = await api.encrypt(text);
+    assert.deepEqual(JSON.parse(JSON.stringify(await api.decrypt(blob, keyB64))), { text, files: [] });
+  }
+});
+
+test('cancelling stops the proof-of-work worker and starts no fallback', async () => {
+  const workers = [];
+  class Worker { constructor() { workers.push(this); } addEventListener() {} postMessage() {} terminate() { this.terminated = true; } }
+  const { api } = frontend({ globals: { Worker, SecNoteArgon2: { argon2id() { throw new Error('fallback started'); }, releaseMemory() {} } } });
+  const solving = api.solvePoW({ challenge: Buffer.alloc(24, 1).toString('base64url'), payloadHash: new Uint8Array(32), bits: 1, rounds: 1, params: POW.params, expiresAt: Date.now() / 1000 + 60 });
+  api.clearPowCache();
+  await assert.rejects(solving, err => err.cancelled === true);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].terminated, true);
+});
+
+test('a changed key of this site is offered to the user and never trusted silently', async () => {
+  const replacement = Buffer.alloc(32, 9).toString('base64url');
+  for (const accept of [false, true]) {
+    const { api, element } = frontend();
+    api.saveTrustedApi('https://notes.example', fixture.pubkey);
+    api.setApiPubKey(fixture.pubkey);
+    const { server } = fakeServer({ pubkey: replacement });
+    api.mockFetchJson(async (url, options) => {
+      const key = 'verifyPubkeyB64' in options ? options.verifyPubkeyB64 : api.currentPubkey();
+      if (key && key !== replacement) throw Object.assign(new Error('response signature invalid'), { code: 'bad_signature' });
+      return server(url, options);
+    });
+    await api.startComposeWarmup();
+    await settle();
+    assert.equal(element('apiTrustStatus').textContent, 'Public key differs from the key trusted before.');
+    assert.equal(api.currentPubkey(), fixture.pubkey);
+    await element(accept ? 'apiTrustAccept' : 'apiTrustReject').handlers.click();
+    await settle();
+    assert.equal(api.currentPubkey(), accept ? replacement : fixture.pubkey);
+    assert.equal(api.getTrustedPubkey('https://notes.example'), accept ? replacement : fixture.pubkey);
+    assert.equal(element('healthLbl').textContent, accept ? 'online' : 'offline');
+  }
+});
+
+test('an unsigned overload answer is reported as a busy server, not as tampering', async () => {
+  const { api, element } = frontend({ fetchImpl: async () => new Response('{"error":{"message":"<injected>"}}', { status: 503 }) });
+  api.setApiPubKey(fixture.pubkey);
+  api.mockSolver();
+  element('noteInput').value = 'secret';
+  await element('composer').handlers.submit({ preventDefault() {} });
+  assert.match(api.chatText(), /server is busy/);
+  assert.doesNotMatch(api.chatText(), /injected|signature/);
+});
+
+test('QR codes of long links match output that was decoded with an independent reader', () => {
+  const node = tag => ({ tag, attrs: {}, nodes: [], setAttribute(name, value) { this.attrs[name] = value; }, appendChild(child) { this.nodes.push(child); } });
+  const context = { document: { createElementNS: (ns, tag) => node(tag) } };
+  vm.runInNewContext(readFileSync('website/qrcode.min.js', 'utf8') + ';this.QRCode = QRCode;', context);
+  // [link length, modules per side, SHA-256 of the drawn path]; versions 7, 14, 16 and 20
+  for (const [length, size, digest] of [[120, 47, '5394f45ebef8a135e85d275b2193012d15416645ddcc0b6838f5729af814e4a7'],
+    [340, 75, 'fa84a506343ebcbde20664f002268a4eda28023bb487af6c39ef1b2335b5fb75'],
+    [470, 87, '6130b0bcc959b8d3555e4ac1bafdeef37c63d80fffc96620ea27a941659a8a17'],
+    [700, 103, '251e84fe0023413e7fdcbcab5f2d60c6b5f7a753b2698d461dc26a8d7075c249']]) {
+    const svg = context.QRCode({ msg: ('https://notes.example/?p=' + 'aB3-'.repeat(200)).slice(0, length), dim: 168, pad: 1, ecl: 'M' });
+    assert.equal(svg.attrs.viewBox, `0 0 ${size} ${size}`);
+    assert.equal(createHash('sha256').update(svg.nodes[0].attrs.d).digest('hex'), digest, length + ' characters');
   }
 });
 
@@ -858,12 +1116,11 @@ test('the WebMCP tool is off by default and registers with registerTool or the o
   assert.equal(calls[0].annotations.readOnlyHint, false);
 
   const tool = calls[0];
-  api.mockCreateNote(async ({ text, ttl }) => ({ nid: 'n' + text.length + '_' + ttl, keyB64: 'K'.repeat(43) }));
+  api.mockCreateNote(async ({ text, ttl }) => ({ nid: 'n' + text.length + '_' + ttl, url: 'https://notes.example/?p=n6#key' }));
   const out = await tool.execute({ text: 'secret', ttl: 43200 });
   assert.equal(out.note_id, 'n6_43200');
   assert.equal(out.expires_in_hours, 12);
-  assert.match(out.link, /^https:\/\/notes\.example\/\?p=n6_43200(&|#)/);
-  assert.ok(out.link.endsWith('#' + 'K'.repeat(43)));
+  assert.equal(out.link, 'https://notes.example/?p=n6#key');
   // failures reject (WebMCP turns a rejection into a tool error); a resolved { error } would read as success
   await assert.rejects(tool.execute({ text: '  ' }), /text is required/);
   await assert.rejects(tool.execute({ text: 'x', ttl: 60 }), /ttl must be/);

@@ -60,6 +60,7 @@ const HEALTH_INTERVAL_MS = 60000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const te = new TextEncoder();
 const td = new TextDecoder();
+const noteText = new TextDecoder('utf-8', { ignoreBOM: true }); // keeps a leading U+FEFF, which the default drops
 
 /* ── State ── */
 const { url: _initUrl, pubkeyB64: _initPubkey } = initialApiConfig();
@@ -71,11 +72,14 @@ let curKey = '';
 const powCache = { create: null, view: null };
 const powInitPromises = { create: null, view: null };
 let powContextVersion = 0;
+let powAbort = new AbortController();
 let presolvedViewNonce = null;
 let presolveViewPromise = null;
 let presolveViewState = null;
 let viewRefreshTimer = null;
 let apiReachable = false;
+let apiKeyMismatch = false;
+let keyChangeAsked = false;
 let apiCheckSeq = 0;
 let composeWarmupSeq = 0;
 let maxPlaintextBytes = DEFAULT_MAX_PLAINTEXT_BYTES;
@@ -187,8 +191,8 @@ const BUILTIN_I18N = {
     NOTE_DESTROYED: 'It has been destroyed on the server and lives only on this page until you burn it or close the tab.',
     NOTE_BURNED: 'Burned. Nothing is left on this page or on the server.',
     FILE_DOWNLOAD: 'Download',
-    BURNED_TITLE: 'This note is already gone.',
-    BURNED_SUB: 'It was read, burned or has expired. Each note opens only once.',
+    BURNED_TITLE: 'This note is not available.',
+    BURNED_SUB: 'It was read, burned or has expired, or the link is damaged. Each note opens only once.',
     ERR_GENERIC: 'Something went wrong: {message}',
     ERR_UNREACHABLE: 'The server is unreachable. Check your connection or the server in settings.',
     ERR_TEXT_TOO_LARGE: 'The text is too long: {size} of {limit}.',
@@ -462,6 +466,10 @@ function getTrustedPubkey(url) {
   const key = normalizeApiUrl(url);
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
 }
+// The key to expect from a server when nothing else names one.
+function knownPubkey(url) {
+  return getTrustedPubkey(url) || (url === apiUrl ? apiPubKeyB64 : null) || (url === DEFAULT_API ? DEFAULT_API_PUBKEY : null);
+}
 function saveTrustedApi(url, pubkey) {
   const normalizedPubkey = normalizePubkeyB64(pubkey);
   if (!normalizedPubkey) return;
@@ -571,6 +579,8 @@ function apiHostLabel(url = apiUrl) {
 
 function clearPowCache() {
   powContextVersion++;
+  powAbort.abort();
+  powAbort = new AbortController();
   clearTimeout(viewRefreshTimer);
   powCache.create = null;
   powCache.view = null;
@@ -580,6 +590,23 @@ function clearPowCache() {
   presolveViewPromise = null;
   presolveViewState = null;
   viewRefreshTimer = null;
+}
+
+// The one place that switches server and key together: work for the previous pair is dropped.
+function useApi(url, pubkeyB64) {
+  const nextKey = normalizePubkeyB64(pubkeyB64);
+  if (url === apiUrl && nextKey === apiPubKeyB64) return;
+  const serverChanged = url !== apiUrl;
+  apiUrl = url;
+  apiPubKeyB64 = nextKey;
+  apiVerifyKey = null;
+  clearPowCache();
+  updateServerInfo({});
+  if (serverChanged) resetServerLimits();
+  apiReachable = false;
+  apiLatencyMs = null;
+  healthState = 'checking';
+  renderHealth();
 }
 
 // A different server may have different limits; forget the old ones until /init answers.
@@ -859,11 +886,12 @@ function updateServerInfo(body) {
   const uptimeEl = $('infoUptime');
   const ramOnlyEl = $('infoRamOnly');
   const binaryEl = $('infoBinary');
-  if (notesEl && typeof body.notes === 'number') notesEl.textContent = body.notes.toLocaleString();
-  if (ramEl && typeof body.ram_usage === 'string') ramEl.textContent = body.ram_usage.slice(0, 32);
+  if (notesEl) notesEl.textContent = typeof body.notes === 'number' ? body.notes.toLocaleString() : '—';
+  if (ramEl) ramEl.textContent = typeof body.ram_usage === 'string' ? body.ram_usage.slice(0, 32) : '—';
   if (keyEl) keyEl.textContent = typeof body.pubkey === 'string' ? body.pubkey.slice(0, 64) : '—';
-  if (filesEl && Number.isInteger(body.max_file_bytes)) {
-    if (body.max_file_bytes > 0) setText(filesEl, 'FILES_UP_TO', { limit: formatBytes(body.max_file_bytes) });
+  if (filesEl) {
+    if (!Number.isInteger(body.max_file_bytes)) { filesEl.textContent = '—'; delete filesEl.dataset.i18n; }
+    else if (body.max_file_bytes > 0) setText(filesEl, 'FILES_UP_TO', { limit: formatBytes(body.max_file_bytes) });
     else setText(filesEl, 'FILES_OFF');
   }
   const passport = body.passport && typeof body.passport === 'object' ? body.passport : null;
@@ -887,6 +915,7 @@ function updateServerInfo(body) {
 async function pingApi(url) {
   const seq = ++apiCheckSeq;
   const base = apiBase(url);
+  const signed = !!apiPubKeyB64;
   if (!apiReachable) setHealth('checking');
 
   try {
@@ -899,23 +928,23 @@ async function pingApi(url) {
 
     if (!response.ok) throw new Error('server error ' + response.status);
     if (seq !== apiCheckSeq || base !== apiBase()) return false;
-    if (apiPubKeyB64 && body?.max_plaintext_bytes !== undefined && body.max_blob_bytes !== undefined) {
-      applyServerLimits(body);
+    if (signed) {
+      if (body?.max_plaintext_bytes !== undefined && body.max_blob_bytes !== undefined) applyServerLimits(body);
+      updateServerInfo(body);
+    } else if (base === pageDefaultApi() && normalizePubkeyB64(body?.pubkey)) {
+      // First contact with the server of this page: trust its key, then ask again and verify the answer.
+      useApi(base, body.pubkey);
+      saveTrustedApi(base, body.pubkey);
+      return await pingApi(base);
     }
-    updateServerInfo(body);
-    if (!apiPubKeyB64 && normalizePubkeyB64(body?.pubkey)) {
-      const pageApi = pageDefaultApi();
-      if (pageApi && base === pageApi) {
-        setApiPubKey(body.pubkey);
-        saveTrustedApi(base, body.pubkey);
-      }
-    }
+    apiKeyMismatch = false;
     apiReachable = true;
     apiLatencyMs = latency;
     setHealth(apiPubKeyB64 ? 'ok' : 'warn');
     return true;
-  } catch {
+  } catch (err) {
     if (seq !== apiCheckSeq || base !== apiBase()) return false;
+    apiKeyMismatch = err?.code === 'bad_signature';
     apiReachable = false;
     setHealth('err');
     return false;
@@ -1019,6 +1048,16 @@ async function getPowInit(scope) {
     return await request;
   } finally {
     if (powInitPromises[scope] === handle) powInitPromises[scope] = null;
+  }
+}
+
+// A challenge works once: the first note takes it, a second one created at the same time gets its own.
+async function takeCreatePow() {
+  while (true) {
+    const init = await getPowInit('create');
+    if (powCache.create !== init) continue;
+    powCache.create = null;
+    return init;
   }
 }
 
@@ -1156,8 +1195,9 @@ async function buildPlaintext(text, files) {
     throw appError('ERR_TEXT_TOO_LARGE', { size: formatBytes(textBytes.byteLength), limit: formatBytes(maxPlaintextBytes) },
       'note exceeds ' + maxPlaintextBytes.toLocaleString() + ' bytes');
   }
-  if (!files.length) return textBytes;
-  if (maxFileBytes <= 0) throw appError('ERR_FILES_DISABLED');
+  // Text that itself starts like an envelope is wrapped in one, or the reader would try to unpack it.
+  if (!files.length && !hasEnvelopeMagic(textBytes)) return textBytes;
+  if (files.length && maxFileBytes <= 0) throw appError('ERR_FILES_DISABLED');
   if (files.length > MAX_FILES) throw appError('ERR_FILES_TOO_MANY', { count: MAX_FILES });
   const total = files.reduce((sum, file) => sum + file.size, 0);
   if (total > maxFileBytes) throw appError('ERR_FILES_TOO_LARGE', { size: formatBytes(total), limit: formatBytes(maxFileBytes) });
@@ -1183,7 +1223,7 @@ async function buildPlaintext(text, files) {
 }
 
 function decodeNotePlaintext(bytes) {
-  if (!hasEnvelopeMagic(bytes)) return { text: td.decode(bytes), files: [] };
+  if (!hasEnvelopeMagic(bytes)) return { text: noteText.decode(bytes), files: [] };
   const malformed = () => appError('ERR_MALFORMED', null, 'malformed note envelope');
   const headerLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(FILE_ENVELOPE_MAGIC.length, false);
   if (headerLen > FILE_ENVELOPE_OVERHEAD_BYTES - FILE_ENVELOPE_PREFIX_BYTES || FILE_ENVELOPE_PREFIX_BYTES + headerLen > bytes.length) throw malformed();
@@ -1195,7 +1235,7 @@ function decodeNotePlaintext(bytes) {
       !Array.isArray(header.files) || header.files.length > MAX_FILES) throw malformed();
   let offset = FILE_ENVELOPE_PREFIX_BYTES + headerLen;
   if (offset + header.text > bytes.length) throw malformed();
-  const text = td.decode(bytes.subarray(offset, offset + header.text));
+  const text = noteText.decode(bytes.subarray(offset, offset + header.text));
   offset += header.text;
   const files = header.files.map(meta => {
     if (!meta || typeof meta.name !== 'string' || typeof meta.type !== 'string' ||
@@ -1245,13 +1285,6 @@ async function viewTokenFromKey(keyB64) {
   return b64u(await sha256(fromb64u(keyB64, AES_KEY_BYTES, 'key')));
 }
 
-function setApiPubKey(b64) {
-  const nextKey = normalizePubkeyB64(b64);
-  if (nextKey !== apiPubKeyB64) clearPowCache();
-  apiPubKeyB64 = nextKey;
-  apiVerifyKey = null;
-}
-
 async function importEd25519VerifyKey(b64) {
   const keyBytes = fromb64u(b64, 32, 'Ed25519 public key');
   return await crypto.subtle.importKey(
@@ -1261,7 +1294,8 @@ async function importEd25519VerifyKey(b64) {
 
 async function verifyResponseSignature(response, bytes, pubkeyB64, context) {
   const sigB64 = response.headers.get('x-secnote-sig-v2');
-  if (!sigB64) throw new Error('response signature missing');
+  // The status is unverified too, but it only picks the error text ("busy", "too large").
+  if (!sigB64) throw Object.assign(new Error('response signature missing'), { status: response.status });
   const sigBytes = fromb64u(sigB64, 64, 'response signature');
   const verifyKey = apiVerifyKey?.pubkey === pubkeyB64
     ? apiVerifyKey.key : await importEd25519VerifyKey(pubkeyB64);
@@ -1269,7 +1303,7 @@ async function verifyResponseSignature(response, bytes, pubkeyB64, context) {
   const prefix = te.encode('secnote-response-v2\n' + context.method + '\n' + context.target + '\n' +
     context.requestId + '\n' + context.requestHash + '\n' + response.status + '\n');
   const valid = await crypto.subtle.verify({ name: 'Ed25519' }, verifyKey, sigBytes, concatBytes(prefix, bytes));
-  if (!valid) throw new Error('response signature invalid');
+  if (!valid) throw Object.assign(new Error('response signature invalid'), { code: 'bad_signature' });
 }
 
 /* ── Proof-of-work solving ── */
@@ -1277,8 +1311,10 @@ function solvePoWWithWorker(payload, onProgress) {
   return new Promise((resolve, reject) => {
     let worker;
     let timer = null;
+    const cancel = () => finish(reject, cancelledError());
     const finish = (fn, value) => {
       if (timer) clearTimeout(timer);
+      payload.signal.removeEventListener('abort', cancel);
       if (worker) worker.terminate();
       fn(value);
     };
@@ -1290,6 +1326,7 @@ function solvePoWWithWorker(payload, onProgress) {
       return;
     }
 
+    payload.signal.addEventListener('abort', cancel, { once: true });
     if (payload.expiresAt) {
       const timeoutMs = Math.max(1, payload.expiresAt * 1000 - Date.now());
       timer = setTimeout(() => finish(reject, Object.assign(new Error('PoW challenge expired'), { expired: true })), timeoutMs);
@@ -1334,6 +1371,7 @@ async function solvePoWInMainThread(payload, onProgress) {
   let counter = 0;
   try {
     while (solutions.length < payload.rounds) {
+      if (payload.signal.aborted) throw cancelledError();
       const nonce = nonceFromCounter(counter++);
       if (leadingZeroBits(SecNoteArgon2.argon2id(nonce, salt, opts), payload.bits)) {
         solutions.push(nonce);
@@ -1350,13 +1388,14 @@ async function solvePoWInMainThread(payload, onProgress) {
   return b64u(concatBytes(...solutions));
 }
 
-async function solvePoW(payload, onProgress) {
+async function solvePoW(work, onProgress) {
+  const payload = { ...work, signal: powAbort.signal };
   if (location.protocol === 'file:') return solvePoWInMainThread(payload, onProgress);
 
   try {
     return await solvePoWWithWorker(payload, onProgress);
   } catch (err) {
-    if (err?.expired) throw err;
+    if (err?.expired || err?.cancelled) throw err;
     return solvePoWInMainThread(payload, onProgress);
   }
 }
@@ -1442,6 +1481,7 @@ function parseSharedLink(raw) {
 }
 
 async function openSharedLink(raw) {
+  if (viewInFlight) throw new Error('wait until the current note is open');
   const link = parseSharedLink(raw);
   const url = new URL(location.href);
   url.search = '';
@@ -1604,10 +1644,10 @@ function describeError(err) {
   const retryAfter = Number.isFinite(err?.retryAfter) ? err.retryAfter : null;
   if (code === 'rate_limited') return { key: 'ERR_RATE', vars: { seconds: retryAfter || 60 } };
   if (code === 'banned') return { key: 'ERR_BANNED', vars: { seconds: retryAfter || 300 } };
-  if (code === 'server_busy') return { key: 'ERR_BUSY' };
+  if (code === 'server_busy' || err?.status === 503) return { key: 'ERR_BUSY' };
   if (['blob_too_large', 'body_too_large', 'plaintext_too_large'].includes(code) || err?.status === 413) return { key: 'ERR_TOO_LARGE' };
   if (code === 'challenge_expired' || err?.expired) return { key: 'ERR_EXPIRED' };
-  if (err?.network) return { key: 'ERR_UNREACHABLE' };
+  if (err?.network || err?.status === 408) return { key: 'ERR_UNREACHABLE' };
   return { key: 'ERR_GENERIC', vars: { message: String(err?.message || 'error').slice(0, 300) } };
 }
 
@@ -2027,6 +2067,7 @@ function parseCommand(text) {
 
 async function runCommand(cmd) {
   if (cmd.name === '/clear') {
+    if (viewInFlight) return; // the note being opened exists only in the pending answer
     clearChat();
     return;
   }
@@ -2168,13 +2209,14 @@ function clearComposer() {
 }
 
 function restoreComposer(text, files) {
-  if ($('noteInput').value || attachments.length) return;
+  if ($('noteInput').value || attachments.length) return false;
   $('noteInput').value = text;
   attachments = files.map(file => ({ id: ++attachSeq, file }));
   renderAttachments();
   autosizeComposer();
   updateCharMeter();
   updateSendAvailability();
+  return true;
 }
 
 /* ── Slash-command menu ── */
@@ -2235,7 +2277,7 @@ function uploadTimeoutMs(bytes) {
 }
 
 function cancelledError() {
-  return Object.assign(new Error('API changed while the note was being sent'), { cancelled: true });
+  return Object.assign(new Error('the server was changed'), { cancelled: true });
 }
 
 // Encrypt → prove (Argon2id) → upload. Shared by the chat and the WebMCP tool.
@@ -2244,15 +2286,12 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
   const version = powContextVersion;
   const isCurrent = () => powContextVersion === version && apiBase() === base;
 
-  let init = await getPowInit('create');
+  let init = await takeCreatePow();
   if (!isCurrent()) throw cancelledError();
   const { blob, keyB64, viewTokenB64 } = await encrypt(text, files);
   if (blob.length > maxBlobBytes) throw appError('ERR_TOO_LARGE');
   const payloadHash = await payloadHashCreate(ttl, blob);
-  if (!isPowFresh(init)) {
-    if (powCache.create === init) powCache.create = null;
-    init = await getPowInit('create');
-  }
+  if (!isPowFresh(init)) init = await takeCreatePow();
   if (!isCurrent()) throw cancelledError();
   const nonce = await solvePoW({
     challenge: init.challenge,
@@ -2263,7 +2302,6 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
     payloadHash,
   }, onProgress);
   if (!isCurrent()) throw cancelledError();
-  if (powCache.create === init) powCache.create = null;
   const body = JSON.stringify({
     alg: 'aes-256-gcm',
     challenge: init.challenge,
@@ -2287,7 +2325,8 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
     throw responseError(response, result, 'failed to create note');
   }
   if (!NID_RE.test(result.nid)) throw new Error('invalid note id from server');
-  return { nid: result.nid, keyB64 };
+  // Built here, while this server and key are certainly the ones that took the note.
+  return { nid: result.nid, url: buildHostedShareUrl(result.nid, keyB64) };
 }
 
 async function sendNote({ text, files }) {
@@ -2295,13 +2334,28 @@ async function sendNote({ text, files }) {
   createInFlight = true;
   updateSendAvailability();
   const ttl = selectedTtl();
-  const userMsg = addUserMessage(text, files);
-  const reply = addTyping('STATUS_CHECKING');
+  let userMsg = addUserMessage(text, files);
+  let reply = addTyping('STATUS_CHECKING');
+  const retry = () => {
+    if (createInFlight) return;
+    reply.remove();
+    userMsg.remove();
+    sendNote({ text, files });
+  };
+  // Back into the composer; when another draft is there already, it stays in the chat to be sent again.
+  const takeBack = err => {
+    reply.remove();
+    userMsg.remove();
+    if (restoreComposer(text, files)) return;
+    userMsg = addUserMessage(text, files);
+    reply = addMessage('bot');
+    showErrorIn(reply, err, retry);
+  };
   let attempt = 0;
   try {
     while (true) {
       try {
-        const { nid, keyB64 } = await createNote({
+        const { nid, url } = await createNote({
           text, files, ttl,
           onProgress: (found, rounds) => reply.typing.setProgress(found, rounds),
           onSolved: async () => {
@@ -2312,7 +2366,7 @@ async function sendNote({ text, files }) {
           },
         });
         await reply.typing.hold(MIN_LINK_STATUS_MS);
-        renderLinkReply(reply, { url: buildHostedShareUrl(nid, keyB64), nid });
+        renderLinkReply(reply, { url, nid });
         return;
       } catch (err) {
         const staleChallenge = ['invalid_challenge', 'challenge_expired'].includes(err?.code) || err?.expired;
@@ -2327,24 +2381,16 @@ async function sendNote({ text, files }) {
     }
   } catch (err) {
     if (err?.cancelled || err?.message === 'PoW initialization was invalidated') {
-      reply.remove();
-      userMsg.remove();
-      restoreComposer(text, files);
+      takeBack(cancelledError());
       return;
     }
     powCache.create = null;
     if (err?.code === 'no_pubkey') {
-      reply.remove();
-      userMsg.remove();
-      restoreComposer(text, files);
+      takeBack(err);
       showNoPubkeyModal();
       return;
     }
-    showErrorIn(reply, err, () => {
-      reply.remove();
-      userMsg.remove();
-      sendNote({ text, files });
-    });
+    showErrorIn(reply, err, retry);
   } finally {
     createInFlight = false;
     updateSendAvailability();
@@ -2572,29 +2618,10 @@ function offerApiSwitchBack() {
   msg.bubble.appendChild(actions);
 }
 
-function useSavedApi() {
-  const saved = initialApiConfig();
-  apiUrl = saved.url;
-  setApiPubKey(saved.pubkeyB64);
-  clearPowCache();
-  resetServerLimits();
-  apiReachable = false;
-  apiLatencyMs = null;
-  healthState = 'checking';
-  renderHealth();
-}
-
 function restoreSavedApi() {
-  useSavedApi();
+  const saved = initialApiConfig();
+  useApi(saved.url, saved.pubkeyB64);
   history.replaceState(null, '', buildComposeUrl());
-  startComposeWarmup();
-}
-
-// The user refused the server or key a link names: nothing may go there afterwards.
-// The link stays in the address bar, so a reload asks again.
-function refuseLinkApi() {
-  useSavedApi();
-  addBotNotice('ERR_UNTRUSTED', null, 'error');
   startComposeWarmup();
 }
 
@@ -2610,7 +2637,7 @@ function clearUrlKey() {
 }
 
 // The view proof is bound only to the note id, so it is solved while the recipient decides.
-function startPresolveView() {
+async function startPresolveView() {
   if (!isGateVisible()) return;
   clearTimeout(viewRefreshTimer);
   presolvedViewNonce = null;
@@ -2618,6 +2645,11 @@ function startPresolveView() {
   const g = gate;
   g.statusWrap.querySelectorAll('.gate-error').forEach(node => node.remove());
   g.typing.setStatus('STATUS_CHECKING');
+  if (!apiPubKeyB64) {
+    // First contact: signed calls need the key that /info reports.
+    await startComposeWarmup();
+    if (gate !== g || !isGateVisible()) return;
+  }
 
   const version = powContextVersion;
   const state = { nid: curNid, version };
@@ -2666,9 +2698,11 @@ async function revealNote() {
   const g = gate;
   const nid = curNid;
   const key = curKey;
+  const pubkeyB64 = apiPubKeyB64;
   const base = apiBase();
-  const version = powContextVersion;
-  const isCurrent = () => powContextVersion === version && apiBase() === base && curNid === nid && gate === g && isGateVisible();
+  // The server deletes the note before it answers, so this answer is shown whatever happens to the
+  // settings meanwhile; only leaving the note discards it.
+  const isCurrent = () => gate === g && isGateVisible();
 
   viewInFlight = true;
   updateRevealAvailability();
@@ -2691,6 +2725,7 @@ async function revealNote() {
           view_token: await viewTokenFromKey(key),
         }),
         maxResponseBytes: readLimit + 4096,
+        verifyPubkeyB64: pubkeyB64,
       },
       uploadTimeoutMs(readLimit)
     );
@@ -2752,14 +2787,37 @@ async function revealNote() {
 // (text size, whether files are allowed). Failures show up in the health signal only.
 async function startComposeWarmup() {
   const seq = ++composeWarmupSeq;
+  const signal = apiConfigController?.signal;
   const ok = await pingApi(apiUrl);
-  if (seq !== composeWarmupSeq || !ok) return;
-  try {
-    await getPowInit('create');
-  } catch (err) {
-    if (seq !== composeWarmupSeq) return;
-    if (err?.code === 'no_pubkey') setHealth('warn');
-  }
+  if (seq !== composeWarmupSeq) return;
+  if (!ok) { if (apiKeyMismatch) askAboutChangedKey(signal); return; }
+  getPowInit('create').catch(err => {
+    if (seq === composeWarmupSeq && err?.code === 'no_pubkey') setHealth('warn');
+  });
+}
+
+// The server of this page signs with another key than the trusted one: it was restarted without a fixed
+// SIGNING_KEY, or somebody sits in between. Only the user can tell, so ask, once per page load.
+async function askAboutChangedKey(signal) {
+  const base = apiBase();
+  if (keyChangeAsked || signal?.aborted || base !== pageDefaultApi()) return;
+  keyChangeAsked = true;
+  const pubkey = await fetchApiPubkey(base, null, signal);
+  if (!pubkey || pubkey === apiPubKeyB64) return;
+  const accepted = await showApiTrustModal({
+    url: base,
+    pubkey,
+    expectedPubkey: apiPubKeyB64,
+    expectedLabel: 'Trusted key',
+    statusClass: 'err',
+    statusText: 'Public key differs from the key trusted before.',
+    acceptLabel: 'Trust new key →',
+    signal,
+  });
+  if (!accepted) return;
+  useApi(base, accepted);
+  startComposeWarmup();
+  startPresolveView();
 }
 
 function openSettings() {
@@ -2814,34 +2872,25 @@ $('saveSettings').addEventListener('click', async () => {
   setServerFormOpen(false);
   const signal = beginApiConfiguration();
 
-  if (isExternalApi(nextApi)) {
-    if (normalizedCandidatePubkey) {
-      // Manual pubkey entered (url|pubkey) — trust directly without modal.
-      setApiPubKey(normalizedCandidatePubkey);
-      saveTrustedApi(nextApi, normalizedCandidatePubkey);
-      confirmedApiUrl = nextApi;
-    } else if (nextApi !== confirmedApiUrl) {
-      const confirmed = await showApiConfirmModal(nextApi, null, signal);
-      if (!confirmed || signal.aborted) return;
-      confirmedApiUrl = nextApi;
-      // apiPubKeyB64 already set inside showApiConfirmModal via setApiPubKey().
-    }
+  let pubkey = normalizedCandidatePubkey;
+  if (pubkey) {
+    saveTrustedApi(nextApi, pubkey); // typed by hand: trusted without a dialog
+  } else if (nextApi === apiUrl && apiPubKeyB64 && apiReachable) {
+    pubkey = apiPubKeyB64;
+  } else if (isExternalApi(nextApi)) {
+    pubkey = await showApiConfirmModal(nextApi, null, signal);
+    if (!pubkey || signal.aborted) return;
   } else {
-    setApiPubKey(normalizedCandidatePubkey || getTrustedPubkey(nextApi) || (nextApi === DEFAULT_API ? DEFAULT_API_PUBKEY : null));
-    if (normalizedCandidatePubkey) saveTrustedApi(nextApi, normalizedCandidatePubkey);
+    pubkey = knownPubkey(nextApi);
   }
+  if (isExternalApi(nextApi)) confirmedApiUrl = nextApi;
 
-  const changed = nextApi !== apiUrl;
-  apiUrl = nextApi;
-  storageSet(LS_KEY, apiUrl);
-  clearPowCache();
-  if (changed) resetServerLimits();
-  apiReachable = false;
-  apiLatencyMs = null;
-  healthState = 'checking';
-  renderHealth();
+  storageSet(LS_KEY, nextApi);
+  const version = powContextVersion;
+  useApi(nextApi, pubkey);
+  keyChangeAsked = false;
   startComposeWarmup();
-  if (isGateVisible()) startPresolveView();
+  if (version !== powContextVersion && !viewInFlight) startPresolveView();
 });
 
 /* ── Runtime placeholder replacement (privacy policy, JSON-LD) ── */
@@ -2955,6 +3004,7 @@ function showExternalApiWarningModal(url, signal = null) {
   });
 }
 
+// Both trust functions return the key the user accepted, or false. The caller switches with useApi().
 async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   if (signal?.aborted) return false;
   const normalizedUrl = normalizeApiUrl(url);
@@ -2966,10 +3016,7 @@ async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   if (storedPubkey && (!pinnedPubkey || storedPubkey === pinnedPubkey)) {
     const verifiedPubkey = await fetchApiPubkey(normalizedUrl, storedPubkey, signal);
     if (signal?.aborted) return false;
-    if (verifiedPubkey === storedPubkey) {
-      setApiPubKey(storedPubkey);
-      return true;
-    }
+    if (verifiedPubkey === storedPubkey) return storedPubkey;
     // Pubkey changed or /info unreachable — fall through to show modals.
   }
 
@@ -3117,11 +3164,8 @@ async function showApiTrustModal({
       $('oApiTrust').removeEventListener('click', onBackdrop);
       signal?.removeEventListener('abort', onAbort);
       trusted = trusted && !signal?.aborted;
-      if (trusted) {
-        saveTrustedApi(url, pubkey);
-        setApiPubKey(pubkey);
-      }
-      resolve(trusted);
+      if (trusted) saveTrustedApi(url, pubkey);
+      resolve(trusted ? pubkey : false);
     }
     function onAccept() { if (allowTrust) done(true); }
     function onReject() { done(false); }
@@ -3158,70 +3202,46 @@ async function route() {
       (parsedApi.pubkeyB64 && !normalizePubkeyB64(parsedApi.pubkeyB64)) ||
       (rawPin && parsedApi.pubkeyB64 && rawPin !== parsedApi.pubkeyB64) ||
       (apiP && !isSafeApiTransport(parsedApi.urlStr))) {
-    clearPowCache();
     addBotNotice('ERR_LINK_PARAMS', null, 'error');
     startComposeWarmup();
     return;
   }
 
-  const previousApi = apiUrl;
-  if (apiP) {
-    const { urlStr: apiPUrl, pubkeyB64: apiPKey } = parseApiConfig(apiP);
-    if (isSafeApiTransport(apiPUrl)) {
-      apiUrl = normalizeApiUrl(apiPUrl);
-      setApiPubKey(apiPKey || pinP || getTrustedPubkey(apiUrl) || (apiUrl === DEFAULT_API ? DEFAULT_API_PUBKEY : null));
-      clearPowCache();
-    }
-  } else if (p && key) {
-    const hostedApi = hostedDefaultApi();
-    if (hostedApi && hostedApi !== apiUrl) {
-      apiUrl = hostedApi;
-      setApiPubKey(getTrustedPubkey(apiUrl) || (apiUrl === DEFAULT_API ? DEFAULT_API_PUBKEY : null));
-      clearPowCache();
-    }
-    if (pinP) setApiPubKey(pinP);
-  }
-  if (apiUrl !== previousApi) resetServerLimits();
   renderHealth();
-
+  // The server and key a link names stay a proposal until the user accepts them: nothing is sent
+  // there before that, and after a refusal the user's own server and key are still in use.
+  const fromLink = !!(apiP || pinP || (p && key));
+  const nextApi = apiP ? normalizeApiUrl(parsedApi.urlStr) : fromLink ? hostedDefaultApi() : apiUrl;
+  let pubkey = pinP || knownPubkey(nextApi);
+  const external = isExternalApi(nextApi);
   // A pin in a shared link is checked on every navigation, even for a previously confirmed origin.
-  if (!isExternalApi() && pinP) {
-    const confirmed = await showPinnedApiTrustResult(apiUrl, pinP, signal);
+  if (external ? (nextApi !== confirmedApiUrl || pinP) : pinP) {
+    pubkey = external
+      ? await showApiConfirmModal(nextApi, pinP || (getTrustedPubkey(nextApi) ? null : pubkey), signal)
+      : await showPinnedApiTrustResult(nextApi, pinP, signal);
     if (signal.aborted) return;
-    if (!confirmed) {
-      refuseLinkApi();
+    if (!pubkey) {
+      if (hasNote) {
+        addBotNotice('ERR_UNTRUSTED', null, 'error'); // the link stays in the address bar, a reload asks again
+      } else {
+        if (!fromLink) { // the user's own saved server
+          storageSet(LS_KEY, '');
+          useApi(hostedDefaultApi(), knownPubkey(hostedDefaultApi()));
+        }
+        history.replaceState(null, '', buildComposeUrl());
+      }
+      startComposeWarmup();
       return;
     }
-    confirmedApiUrl = apiUrl;
-  } else if (isExternalApi() && (apiUrl !== confirmedApiUrl || pinP)) {
-    const hadPinnedApi = !!apiPubKeyB64;
-    const confirmed = await showApiConfirmModal(apiUrl, apiPubKeyB64, signal);
-    if (signal.aborted) return;
-    if (!confirmed) {
-      if (hadPinnedApi && hasNote) {
-        refuseLinkApi();
-        return;
-      }
-      apiUrl = hostedDefaultApi();
-      setApiPubKey(getTrustedPubkey(apiUrl) || (apiUrl === DEFAULT_API ? DEFAULT_API_PUBKEY : null));
-      storageSet(LS_KEY, '');
-      clearPowCache();
-      resetServerLimits();
-      renderHealth();
-      const cleanUrl = new URL(location.href);
-      cleanUrl.searchParams.delete('api');
-      cleanUrl.searchParams.delete('pin');
-      history.replaceState(null, '', cleanUrl.toString());
-    } else {
-      confirmedApiUrl = apiUrl;
-    }
+    confirmedApiUrl = nextApi;
   }
+  useApi(nextApi, pubkey);
 
   if (hasNote) {
     curNid = p;
     curKey = key;
     renderGate();
-    startComposeWarmup();
+    if (apiPubKeyB64) startComposeWarmup(); // otherwise startPresolveView() needs its answer and starts it
     startPresolveView();
   } else {
     startComposeWarmup();
@@ -3259,8 +3279,8 @@ function registerAgentTools(modelContext) {
       if (typeof text !== 'string' || !text.trim()) throw new Error('text is required');
       if (plaintextByteLength(text) > maxPlaintextBytes) throw new Error('text exceeds ' + maxPlaintextBytes + ' bytes');
       if (ttl !== 43200 && ttl !== 86400) throw new Error('ttl must be 43200 or 86400');
-      const { nid, keyB64 } = await createNote({ text, files: [], ttl });
-      return { link: buildHostedShareUrl(nid, keyB64), note_id: nid, expires_in_hours: ttl / 3600 };
+      const { nid, url } = await createNote({ text, files: [], ttl });
+      return { link: url, note_id: nid, expires_in_hours: ttl / 3600 };
     },
   };
   try {
