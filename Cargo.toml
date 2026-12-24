@@ -10,7 +10,7 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 base64 = "0.22.1"
 ed25519-dalek = "3"
 dotenvy = "0.15"
-http = "1"
+http-body-util = { version = "0.1.5", features = ["channel"] }
 hyper-util = { version = "0.1.21", features = ["server-auto", "service", "tokio"] }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +27,6 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 libc = "0.2"
 
 [dev-dependencies]
-http-body-util = "0.1"
 tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]

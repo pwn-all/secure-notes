@@ -16,7 +16,7 @@ Version 1 — November 2026. Implemented in `src/hardening.rs`, `src/lib.rs` (`/
 | Swap observation | `/proc/swaps` (Linux) | Tells the reader whether locking matters on this host at all. | `swap_present` |
 | Zeroize on drop | `zeroize` on `NoteEntry` and on the read response wrapper | The stored ciphertext and read-token hash are overwritten with zeros when a note is read, expires or is evicted, not merely unlinked from the map. (Argon2id proof-of-work inputs are public, so the verifier's memory holds nothing secret.) | `zeroize_on_drop: true` |
 
-Zeroize is defense in depth for the long-lived copy, not a guarantee that no copy survives. Transient copies are not zeroized: the request body buffer and the deserialized JSON on create, the serialized and signed response body on read (including the signature message built in `sign_response_middleware`), TLS and HTTP/2 buffers, and allocator spare capacity. They are short-lived and freed, but their pages may keep old bytes until reused.
+Zeroize is defense in depth for the long-lived copy, not a guarantee that no copy survives. Transient copies are not zeroized: the request body buffer and the deserialized JSON on create, the serialized and signed response body on read (including the signature message built in `sign_response_middleware` and the pieces it is sent in), TLS and HTTP/2 buffers, and allocator spare capacity. They are short-lived and freed, but their pages may keep old bytes until reused.
 
 Memory locking is deliberately conservative. With `MCL_FUTURE` and a finite limit, the first allocation past the limit fails and the process aborts instead of silently staying unlocked, so the server only locks when the limit is unlimited and otherwise says why:
 
@@ -29,7 +29,7 @@ docker run --ulimit memlock=-1:-1 ... secnote
 ulimit -l unlimited
 ```
 
-Pinned memory cannot be reclaimed by swapping. With file uploads enabled (`MAX_FILE_BYTES`), stored notes and request buffers can be large; size the container or host memory for `MAX_NOTE_STORAGE_BYTES` plus roughly `MAX_CONCURRENT_API_REQUESTS × 3 × max_blob_bytes`, otherwise the kernel's OOM killer, not swap, handles the overflow — and a restart drops every note.
+Pinned memory cannot be reclaimed by swapping. With file uploads enabled (`MAX_FILE_BYTES`), stored notes and request buffers can be large; size the container or host memory for `MAX_NOTE_STORAGE_BYTES` (which also covers read notes until their response is sent) plus roughly `MAX_CONCURRENT_API_REQUESTS × 3 × max_blob_bytes`, otherwise the kernel's OOM killer, not swap, handles the overflow — and a restart drops every note.
 
 ## 2. The instance passport
 

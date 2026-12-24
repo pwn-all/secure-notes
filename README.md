@@ -63,7 +63,7 @@ No apps to install, no packages to build, no runtime to configure. Works in air-
 
 > Legend: ✅ Yes &nbsp;|&nbsp; ⚠️ Partial / optional &nbsp;|&nbsp; ❌ No
 
-| Feature | **SecNote** | [PrivateBin](https://github.com/nicktacular/PrivateBin) | [Cryptgeon](https://github.com/cupcakearmy/cryptgeon) | [Yopass](https://github.com/jhaals/yopass) | [One-Time Secret](https://github.com/onetimesecret/onetimesecret) |
+| Feature | **SecNote** | [PrivateBin](https://github.com/PrivateBin/PrivateBin) | [Cryptgeon](https://github.com/cupcakearmy/cryptgeon) | [Yopass](https://github.com/jhaals/yopass) | [One-Time Secret](https://github.com/onetimesecret/onetimesecret) |
 |---|:---:|:---:|:---:|:---:|:---:|
 | **Backend language** | Rust | PHP | Rust + TS | Go | Ruby |
 | **Storage** | RAM only | Filesystem / DB | Redis / RAM | Memcached / Redis | Redis |
@@ -201,12 +201,13 @@ Unset and empty variables use the default. The server refuses to start with a va
 | `HTTP_BIND_ADDR` | `0.0.0.0:80` | HTTP redirect listener |
 | `HTTPS_BIND_ADDR` | `0.0.0.0:443` | HTTPS listener (`BIND_ADDR` is a legacy alias) |
 | `PUBLIC_HOST` | (from `Host` header) | Hostname used in HTTP→HTTPS redirects, with the public HTTPS port if it differs from the listener's (`example.com:443`); inferred from the request `Host` header if not set |
+| `TRUSTED_PROXIES` | (unset) | Comma-separated addresses or prefixes of your reverse proxies (`127.0.0.1,10.0.0.0/8`). For requests from them, limits and bans use the last `X-Forwarded-For` address that is not itself a listed proxy. Otherwise the header is ignored |
 | `TLS_CERT_PATH` | `/etc/letsencrypt/live/localhost/fullchain.pem` | TLS certificate chain |
 | `TLS_KEY_PATH` | `/etc/letsencrypt/live/localhost/privkey.pem` | TLS private key |
 | `RUNTIME_CONFIG_PATH` | (unset) | Optional JSON settings file read at startup and on Unix `SIGHUP` |
 | `CHALLENGE_TTL_SECS` | `150` | PoW challenge lifetime |
 | `POW_BITS_CREATE` | `4` | Base difficulty for note creation, in leading zero bits per Argon2id solution, 1–12 (alias: `POW_BITS`) |
-| `POW_BITS_CREATE_MAX` | `7` | Max creation difficulty under load, up to 12 (alias: `POW_BITS_MAX`) |
+| `POW_BITS_CREATE_MAX` | `7` | Max creation difficulty under load or while the note store fills up, up to 12 (alias: `POW_BITS_MAX`) |
 | `POW_BITS_VIEW` | `3` | Base difficulty for note reading, 1–12 |
 | `POW_BITS_VIEW_MAX` | `5` | Max reading difficulty under load, up to 12 |
 | `POW_ROUNDS_CREATE` | `4` | Distinct solutions required per create request (1–16); expected work is `rounds × 2^bits` evaluations |
@@ -219,11 +220,11 @@ Unset and empty variables use the default. The server refuses to start with a va
 | `MAX_FILE_BYTES` | `0` | Total size of encrypted file attachments per note, 0–67108864 (64 MiB); `0` disables uploads. When set, the accepted blob grows to `base64url(12 + 16 + MAX_PLAINTEXT_BYTES + 16384 + MAX_FILE_BYTES)` |
 | `UPLOAD_TIMEOUT_SECS` | `120` | Body read and handler deadline for API requests while `MAX_FILE_BYTES` > 0 (10–600); otherwise 10 seconds |
 | `PUBLISH_PASSPORT` | `1` | Include the instance passport (version, start time, binary SHA-256, hardening flags) in the signed `/info` response; `0` omits it |
-| `MAX_NOTE_STORAGE_BYTES` | `67108864` | Total stored encoded ciphertext budget (64 MiB); excludes map overhead, TLS, and request buffers |
+| `MAX_NOTE_STORAGE_BYTES` | `67108864` | Budget for encoded ciphertext in the store and in read responses still being sent (64 MiB); excludes map overhead, TLS, and request buffers |
 | `MAX_NOTES` | `50000` | Maximum active notes |
 | `MAX_ACTIVE_CHALLENGES` | `10000` | Maximum active PoW challenges |
 | `MAX_TRACKING_ENTRIES` | `100000` | Maximum entries in each anti-abuse tracking map |
-| `MAX_CONCURRENT_API_REQUESTS` | `64` | API requests processed concurrently, clamped to 1–1024; excess requests receive 503 |
+| `MAX_CONCURRENT_API_REQUESTS` | `64` | API requests processed concurrently, clamped to 1–1024; excess requests receive 503. One client may hold an eighth of them (at least one) with unfinished uploads and receives 429 beyond that |
 | `POW_FAIL_WINDOW_SECS` | `600` | Window for counting PoW failures per IP |
 | `BAN_SHORT_SECS` | `300` | Ban after 3 failures within the window; each further failure within it bans again |
 | `SIGNING_KEY` | (random at startup) | Base64url-encoded 32-byte Ed25519 signing key seed. Set this to keep the public key stable across restarts so pinned clients don't need to re-trust after a redeploy |
@@ -259,7 +260,7 @@ All shown fields are optional and use the ranges in the table above. Omitted fie
 
 New challenges use the updated PoW settings. Issued challenges remain valid with their original parameters until spent or expired. Per-note upload limits apply from the start of each upload request. The total storage budget is checked when storing a new note. Lowering it can block new writes until existing notes are read or expire, and stored notes retain their original lifetime and remain readable after an upload limit is reduced.
 
-**File uploads and memory.** Notes live in RAM, so `MAX_FILE_BYTES` is a memory decision. `MAX_NOTE_STORAGE_BYTES` caps the stored total (the server warns at startup if it is smaller than one maximum-size note). Request handling buffers each body and signed response, so peak transient memory is roughly `MAX_CONCURRENT_API_REQUESTS × 3 × max_blob_bytes` on top of stored notes — about 17 GiB for 64 requests at the 64 MiB maximum. Lower `MAX_CONCURRENT_API_REQUESTS` or the file limit accordingly, and remember that with memory pinned (`--ulimit memlock=-1:-1`) none of it can be swapped out.
+**File uploads and memory.** Notes live in RAM, so `MAX_FILE_BYTES` is a memory decision. `MAX_NOTE_STORAGE_BYTES` caps the total of stored notes and of read notes still on their way to the reader (the server warns at startup if it is smaller than one maximum-size note). A reader has 60 seconds plus one second per 16 KiB to receive a note; after that the server drops it. Request handling buffers each body and signed response, so peak transient memory is roughly `MAX_CONCURRENT_API_REQUESTS × 3 × max_blob_bytes` on top of stored notes — about 17 GiB for 64 requests at the 64 MiB maximum. Lower `MAX_CONCURRENT_API_REQUESTS` or the file limit accordingly, and remember that with memory pinned (`--ulimit memlock=-1:-1`) none of it can be swapped out.
 
 ## API
 
@@ -284,7 +285,7 @@ secnote-response-v2
 <decimal HTTP status>
 ```
 
-Use the SHA-256 of an empty body for a bodyless request. A client must compare the signature with its own request context and a new nonce for every request. The official frontend verifies the raw bytes before decoding JSON. It rejects missing/invalid v2 signatures and never falls back to the legacy signature. Request bodies and handler execution each have a 10-second deadline (`UPLOAD_TIMEOUT_SECS` when file uploads are enabled). Overload, invalid request IDs, and failures while reading the request body are rejected before a complete signing context exists; these early errors may be unsigned and are treated as untrusted failures by the official client.
+Use the SHA-256 of an empty body for a bodyless request. A client must compare the signature with its own request context and a new nonce for every request. The official frontend verifies the raw bytes before decoding JSON. It rejects missing/invalid v2 signatures and never falls back to the legacy signature. Request bodies and handler execution each have a 10-second deadline (`UPLOAD_TIMEOUT_SECS` when file uploads are enabled). Requests other than note creation may carry at most 2 KiB. Invalid request IDs, too many or too slow uploads, and failures while reading the request body are rejected before a complete signing context exists; these early errors are unsigned and are treated as untrusted failures by the official client.
 
 The legacy header is retained for API compatibility; it authenticates **only the body** and provides no replay or request-context protection:
 
@@ -461,7 +462,9 @@ PLAYWRIGHT=/path/to/node_modules/playwright node tests/browser-paths.cjs --binar
 
 Set `PUBLIC_HOST` to your instance hostname to give HTTP redirects a fixed destination. The certificate setup scripts set it from the supplied domain. Keep `SIGNING_KEY` private and stable across redeploys, and publish the backend and frontend together because the official client requires signature v2.
 
-The server limits HTTP/1 headers to 32 KiB/64 fields with a 10-second read deadline. HTTP/2 permits 64 concurrent streams and a 16 KiB header list, with keepalive checks. Configure ingress limits for total connections, initial bytes, idle sockets, and aggregate request rate; protocol detection and an incomplete HTTP/2 preface precede these handler limits. A reverse proxy also changes the IP observed by built-in rate limits; forwarded headers must follow an explicit trusted-proxy policy.
+The server limits HTTP/1 headers to 32 KiB/64 fields with a 10-second read deadline, and closes a new connection that sends no complete request headers for 10 seconds. HTTP/2 permits 64 concurrent streams and a 16 KiB header list, with keepalive checks. Configure ingress limits for total connections, idle sockets, and aggregate request rate.
+
+Behind an HTTP reverse proxy or a CDN, set `TRUSTED_PROXIES`. Without it, every visitor has the proxy's address: three wrong proofs from one of them ban everyone for `BAN_SHORT_SECS`, and the rate limits apply to all visitors together. A proxy that only forwards TCP hides the address completely: limit clients in that proxy and set `BAN_SHORT_SECS` and the `RATE_*` limits to `0`.
 
 Before opening a Docker deployment to the public, build and run the exact image on Linux, exercise note creation/read and certificate renewal/reload, and verify its runtime identity:
 

@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority},
     response::{IntoResponse, Redirect},
 };
-use axum_server::{Handle, tls_rustls::RustlsConfig};
+use axum_server::{Handle, accept::NoDelayAcceptor, tls_rustls::RustlsConfig};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use hyper_util::{
@@ -175,7 +175,9 @@ async fn serve(hardening: RamOnlyReport) -> Result<(), Box<dyn std::error::Error
     configure_http(http_listener.http_builder());
     let http_server = http_listener.serve(redirect_app.into_make_service());
 
+    // A note leaves in several writes; with Nagle's algorithm the last one waits about 40 ms.
     let mut https_listener = axum_server::bind_rustls(https_addr, tls_config)
+        .map(|tls| tls.acceptor(NoDelayAcceptor::new()))
         .handle(handle)
         .first_request_timeout(REQUEST_HEAD_TIMEOUT);
     configure_http(https_listener.http_builder());

@@ -518,6 +518,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -865,7 +866,6 @@ dependencies = [
  "base64",
  "dotenvy",
  "ed25519-dalek",
- "http",
  "http-body-util",
  "hyper-util",
  "libc",

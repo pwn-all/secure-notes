@@ -8,7 +8,7 @@ use std::{
     path::Path as FsPath,
     str::FromStr,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex as StdMutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -19,8 +19,11 @@ pub mod hardening;
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::{
     Extension, Json, Router,
-    body::{Body, to_bytes},
-    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
+    body::{Body, Bytes, to_bytes},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -28,6 +31,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
+use http_body_util::channel::Channel;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,7 +84,15 @@ const DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = 120;
 const UPLOAD_TIMEOUT_SECS_MAX: u64 = 600;
 const GENERATED_NID_BYTES: usize = 16;
 const GENERATED_NID_B64_LEN: usize = 22;
+/// JSON around the blob of a create request, and the whole body of every other request.
 const JSON_BODY_OVERHEAD_BYTES: usize = 2048;
+/// One client may hold this share of `MAX_CONCURRENT_API_REQUESTS` with unfinished uploads.
+const UPLOADS_PER_CLIENT_DIVISOR: usize = 8;
+/// A read note leaves in copies of this size, so a slow reader never holds the whole buffer.
+const DELIVERY_CHUNK_BYTES: usize = 16 * 1024;
+/// Time to deliver a note: a fixed part plus this minimum rate (the official client needs more).
+const DELIVERY_GRACE_SECS: u64 = 60;
+const DELIVERY_MIN_BYTES_PER_SEC: u64 = 16 * 1024;
 /// Minimum response size buffered for signing; grows with the effective blob limit.
 const SIG_BODY_LIMIT_MIN: usize = 512 * 1024;
 const MAX_SUPPORTED_BLOB_BYTES: usize = 48 * 1024;
@@ -98,6 +110,49 @@ pub struct RateLimits {
     pub init_per_minute: u32,
     pub create_per_minute: u32,
     pub view_per_minute: u32,
+}
+
+/// One address (`192.0.2.1`) or a prefix (`10.0.0.0/8`, `fd00::/8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    address: IpAddr,
+    prefix: u32,
+}
+
+impl Network {
+    fn contains(&self, ip: IpAddr) -> bool {
+        // Shifting by the full width means the prefix 0, which matches everything.
+        match (self.address, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b))
+                .checked_shr(32 - self.prefix)
+                .is_none_or(|rest| rest == 0),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b))
+                .checked_shr(128 - self.prefix)
+                .is_none_or(|rest| rest == 0),
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for Network {
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, ()> {
+        let (address, prefix) = match raw.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (raw, None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| ())?;
+        let width = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.parse().map_err(|_| ())?,
+            None => width,
+        };
+        if prefix > width {
+            return Err(());
+        }
+        Ok(Self { address, prefix })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +189,8 @@ pub struct AppConfig {
     pub max_note_storage_bytes: usize,
     pub max_concurrent_api_requests: usize,
     pub max_tracking_entries: usize,
+    /// Reverse proxies whose `X-Forwarded-For` is believed; empty ignores the header.
+    pub trusted_proxies: Vec<Network>,
     pub pow_fail_window_secs: u64,
     pub ban_short_secs: u64,
     pub cleanup_interval_secs: u64,
@@ -205,6 +262,17 @@ impl AppConfig {
                 "MAX_TRACKING_ENTRIES",
                 DEFAULT_MAX_TRACKING_ENTRIES,
             )?,
+            trusted_proxies: get("TRUSTED_PROXIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|network| !network.is_empty())
+                .map(|network| {
+                    network.parse().map_err(|()| {
+                        format!("TRUSTED_PROXIES: {network} is not an IP address or prefix")
+                    })
+                })
+                .collect::<Result<_, _>>()?,
             pow_fail_window_secs: setting(get, "POW_FAIL_WINDOW_SECS", 600)?,
             ban_short_secs: setting(get, "BAN_SHORT_SECS", 300)?,
             cleanup_interval_secs: setting(get, "CLEANUP_INTERVAL_SECS", 30)?,
@@ -405,7 +473,11 @@ struct StateInner {
     notes: Mutex<NoteStore>,
     largest_accepted_blob: AtomicUsize,
     api_permits: Semaphore,
-    pow_verify_permits: Semaphore,
+    /// Unfinished create requests per client key.
+    uploads: StdMutex<HashMap<String, usize>>,
+    /// Ciphertext that left the store and is not yet handed to the connection.
+    delivering_bytes: Arc<AtomicUsize>,
+    pow_verify_permits: Arc<Semaphore>,
     abuse: Mutex<HashMap<String, AbuseEntry>>,
     rate_windows: Mutex<HashMap<String, RateEntry>>,
 }
@@ -438,6 +510,8 @@ struct ChallengeEntry {
     challenge_bytes: Vec<u8>,
     spec: PowSpec,
     expires_at: u64,
+    /// Later than `expires_at`: a request that arrived in time may still be uploading.
+    keep_until: u64,
 }
 
 /// Stored ciphertext. Overwritten with zeros when it leaves the store (read, expiry,
@@ -534,7 +608,9 @@ impl AppState {
         Self {
             inner: Arc::new(StateInner {
                 api_permits: Semaphore::new(config.max_concurrent_api_requests),
-                pow_verify_permits: Semaphore::new(config.pow_verify_concurrency.max(1)),
+                uploads: StdMutex::new(HashMap::new()),
+                delivering_bytes: Arc::new(AtomicUsize::new(0)),
+                pow_verify_permits: Arc::new(Semaphore::new(config.pow_verify_concurrency.max(1))),
                 active_config: RwLock::new(Arc::clone(&config)),
                 config,
                 signing_key,
@@ -586,10 +662,15 @@ impl AppState {
             .map(|k| URL_SAFE_NO_PAD.encode(k.verifying_key().to_bytes()))
     }
 
+    /// Bytes charged to `MAX_NOTE_STORAGE_BYTES`: stored notes and notes still being delivered.
+    fn used_note_bytes(&self, notes: &NoteStore) -> usize {
+        notes.blob_bytes + self.inner.delivering_bytes.load(Ordering::Relaxed)
+    }
+
     async fn cleanup_expired(&self, now: u64) {
         {
             let mut challenges = self.inner.challenges.lock().await;
-            challenges.retain(|_, c| c.expires_at > now);
+            challenges.retain(|_, c| c.keep_until > now);
         }
 
         {
@@ -614,7 +695,7 @@ impl AppState {
     async fn stat_snapshot(&self) -> StatSnapshot {
         let notes_guard = self.inner.notes.lock().await;
         let notes_count = notes_guard.entries.len();
-        let notes_bytes = notes_guard.blob_bytes
+        let notes_bytes = self.used_note_bytes(&notes_guard)
             + notes_count
                 * (size_of::<String>() + GENERATED_NID_B64_LEN + size_of::<NoteEntry>() + 32);
         drop(notes_guard);
@@ -638,6 +719,99 @@ impl AppState {
             estimated_bytes: notes_bytes + challenges_bytes + abuse_bytes + rates_bytes,
         }
     }
+}
+
+/// The caller as the signing middleware saw it, before the body was read.
+#[derive(Clone)]
+struct Client {
+    key: String,
+    /// Challenge expiry is judged by this time, so a slow upload does not outlive its proof.
+    request_received_at: u64,
+}
+
+/// Counts one unfinished create request of a client until it is dropped.
+struct UploadSlot {
+    state: AppState,
+    client_key: String,
+}
+
+impl UploadSlot {
+    fn acquire(state: &AppState, client_key: &str) -> Option<Self> {
+        let limit =
+            (state.config().max_concurrent_api_requests / UPLOADS_PER_CLIENT_DIVISOR).max(1);
+        let mut uploads = state.inner.uploads.lock().unwrap();
+        let open = uploads.entry(client_key.to_owned()).or_default();
+        if *open >= limit {
+            return None;
+        }
+        *open += 1;
+        Some(Self {
+            state: state.clone(),
+            client_key: client_key.to_owned(),
+        })
+    }
+}
+
+impl Drop for UploadSlot {
+    fn drop(&mut self) {
+        let mut uploads = self.state.inner.uploads.lock().unwrap();
+        if let Some(open) = uploads.get_mut(&self.client_key) {
+            *open -= 1;
+            if *open == 0 {
+                uploads.remove(&self.client_key);
+            }
+        }
+    }
+}
+
+/// Keeps a read note charged to the storage budget until its response is handed over.
+struct Delivery {
+    delivering_bytes: Arc<AtomicUsize>,
+    blob_bytes: usize,
+}
+
+impl Delivery {
+    fn new(state: &AppState, blob_bytes: usize) -> Self {
+        let delivering_bytes = Arc::clone(&state.inner.delivering_bytes);
+        delivering_bytes.fetch_add(blob_bytes, Ordering::Relaxed);
+        Self {
+            delivering_bytes,
+            blob_bytes,
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.delivering_bytes
+            .fetch_sub(self.blob_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Sends a read note piece by piece and gives up at the deadline. hyper has no write timeout
+/// and does not poll a body while the peer reads nothing, so the clock runs in its own task.
+fn deliver(body: Bytes, delivery: Arc<Delivery>, deadline: Duration) -> Body {
+    let (mut sender, channel) = Channel::<Bytes, io::Error>::new(1);
+    tokio::spawn(async move {
+        let sent = tokio::time::timeout(deadline, async {
+            for chunk in body.chunks(DELIVERY_CHUNK_BYTES) {
+                if sender
+                    .send_data(Bytes::copy_from_slice(chunk))
+                    .await
+                    .is_err()
+                {
+                    break; // the connection is gone
+                }
+            }
+        })
+        .await;
+        drop(body);
+        drop(delivery);
+        if sent.is_err() {
+            sender.abort(io::ErrorKind::TimedOut.into());
+        }
+    });
+    Body::new(channel)
 }
 
 #[derive(Clone, Copy)]
@@ -678,6 +852,17 @@ impl ApiError {
     fn with_retry_after(mut self, retry_after_secs: u64) -> Self {
         self.retry_after_secs = Some(retry_after_secs.max(1));
         self
+    }
+}
+
+/// axum answers extractor failures in plain text; the API promises its JSON envelope.
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::new(
+            rejection.status(),
+            "invalid_request",
+            "request body must be JSON with the documented fields",
+        )
     }
 }
 
@@ -898,15 +1083,20 @@ async fn sign_response_middleware(
         return next.run(req).await;
     }
 
-    // Reject overload before buffering JSON or waiting on a shared state lock.
-    let Ok(_permit) = state.inner.api_permits.try_acquire() else {
+    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() else {
         return ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_busy",
-            "too many active requests",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "client address unavailable",
         )
-        .with_retry_after(5)
         .into_response();
+    };
+    let client = Client {
+        key: client_key_from_ip(
+            state.config(),
+            client_ip(&state.config().trusted_proxies, peer.ip(), req.headers()),
+        ),
+        request_received_at: now_ts(),
     };
     let request_id = match req.headers().get(REQUEST_ID_HEADER) {
         None => String::new(), // Legacy clients may omit the freshness nonce.
@@ -934,10 +1124,48 @@ async fn sign_response_middleware(
         .to_owned();
     let (mut parts, body) = req.into_parts();
     let config = state.active_config();
-    let body_limit = config.max_request_body_bytes();
     let deadline = config.request_timeout();
+    let server_busy = || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_busy",
+            "too many active requests",
+        )
+        .with_retry_after(5)
+        .into_response()
+    };
+    // Only a create body is large enough to need a permit while it arrives. Everything else is
+    // read first, so requests that never finish cannot occupy the permits of other clients.
+    let is_create = parts.method == Method::POST && parts.uri.path() == "/api/v1/notes";
+    let (body_limit, body_deadline, upload) = if is_create {
+        let Some(slot) = UploadSlot::acquire(&state, &client.key) else {
+            return ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many unfinished uploads",
+            )
+            .with_retry_after(5)
+            .into_response();
+        };
+        let Ok(permit) = state.inner.api_permits.try_acquire() else {
+            return server_busy();
+        };
+        (
+            config.max_request_body_bytes(),
+            deadline,
+            Some((permit, slot)),
+        )
+    } else {
+        (
+            JSON_BODY_OVERHEAD_BYTES,
+            Duration::from_secs(BASE_REQUEST_TIMEOUT_SECS),
+            None,
+        )
+    };
     parts.extensions.insert(Arc::clone(&config));
-    let request_bytes = match tokio::time::timeout(deadline, to_bytes(body, body_limit)).await {
+    parts.extensions.insert(client);
+    let request_bytes = match tokio::time::timeout(body_deadline, to_bytes(body, body_limit)).await
+    {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
             return ApiError::new(
@@ -958,31 +1186,32 @@ async fn sign_response_middleware(
     };
     let request_hash = URL_SAFE_NO_PAD.encode(sha256_bytes(&request_bytes));
     let request = Request::from_parts(parts, Body::from(request_bytes));
-    let response = match tokio::time::timeout(deadline, next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => ApiError::new(
-            StatusCode::REQUEST_TIMEOUT,
-            "request_timeout",
-            "request timed out",
-        )
-        .into_response(),
+    // Both are held until the response is signed: signing buffers it once more.
+    let (permit, _slot) = match upload {
+        Some((permit, slot)) => (Ok(permit), Some(slot)),
+        None => (state.inner.api_permits.try_acquire(), None),
+    };
+    let response = if permit.is_err() {
+        server_busy()
+    } else {
+        match tokio::time::timeout(deadline, next.run(request)).await {
+            Ok(response) => response,
+            Err(_) => ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "request timed out",
+            )
+            .into_response(),
+        }
     };
 
-    let Some(signing_key) = state.inner.signing_key.as_ref() else {
-        return response;
-    };
-
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    let delivery = parts.extensions.remove::<Arc<Delivery>>();
     // A stored note may have been accepted under a larger upload budget.
-    let response_limit =
-        parts
-            .extensions
-            .get::<StoredNoteSize>()
-            .map_or(config.signed_response_limit(), |size| {
-                config
-                    .signed_response_limit()
-                    .max(size.0 + JSON_BODY_OVERHEAD_BYTES)
-            });
+    let response_limit = delivery
+        .as_ref()
+        .map_or(0, |note| note.blob_bytes + JSON_BODY_OVERHEAD_BYTES)
+        .max(config.signed_response_limit());
     let (mut parts, bytes) = match to_bytes(body, response_limit).await {
         Ok(bytes) => (parts, bytes),
         Err(_) => {
@@ -1002,29 +1231,39 @@ async fn sign_response_middleware(
         }
     };
 
-    let sig = signing_key.sign(&bytes);
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-    if let Ok(val) = HeaderValue::from_str(&sig_b64) {
-        parts
-            .headers
-            .insert(header::HeaderName::from_static("x-secnote-sig"), val);
+    if let Some(signing_key) = &state.inner.signing_key {
+        let sig = signing_key.sign(&bytes);
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        if let Ok(val) = HeaderValue::from_str(&sig_b64) {
+            parts
+                .headers
+                .insert(header::HeaderName::from_static("x-secnote-sig"), val);
+        }
+
+        let message = response_signature_message(
+            &method,
+            &target,
+            &request_id,
+            &request_hash,
+            parts.status,
+            &bytes,
+        );
+        let signature = URL_SAFE_NO_PAD.encode(signing_key.sign(&message).to_bytes());
+        parts.headers.insert(
+            header::HeaderName::from_static(SIGNATURE_V2_HEADER),
+            HeaderValue::from_str(&signature).expect("base64url signature is a valid header"),
+        );
     }
 
-    let message = response_signature_message(
-        &method,
-        &target,
-        &request_id,
-        &request_hash,
-        parts.status,
-        &bytes,
-    );
-    let signature = URL_SAFE_NO_PAD.encode(signing_key.sign(&message).to_bytes());
-    parts.headers.insert(
-        header::HeaderName::from_static(SIGNATURE_V2_HEADER),
-        HeaderValue::from_str(&signature).expect("base64url signature is a valid header"),
-    );
-
-    Response::from_parts(parts, Body::from(bytes))
+    let Some(delivery) = delivery else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    let deadline =
+        Duration::from_secs(DELIVERY_GRACE_SECS + bytes.len() as u64 / DELIVERY_MIN_BYTES_PER_SEC);
+    Response::from_parts(parts, deliver(bytes, delivery, deadline))
 }
 
 fn response_signature_message(
@@ -1110,16 +1349,27 @@ async fn info_handler(
     })
 }
 
+/// Extra difficulty bits for a store that is half, three quarters or nine tenths full.
+fn fill_level_bits(used: usize, limit: usize) -> u8 {
+    match used.saturating_mul(100) / limit.max(1) {
+        0..50 => 0,
+        50..75 => 1,
+        75..90 => 2,
+        _ => 3,
+    }
+}
+
 async fn init_handler(
     State(state): State<AppState>,
     Extension(config): Extension<Arc<AppConfig>>,
-    ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
-    Query(query): Query<InitQuery>,
+    Extension(client): Extension<Client>,
+    query: Result<Query<InitQuery>, QueryRejection>,
 ) -> Result<Json<InitResponse>, ApiError> {
     let now = now_ts();
-    let client_ip = client_addr.ip();
-    let client_key = client_key_from_ip(state.config(), client_ip);
-    let scope = PowScope::from_query(query.scope.as_deref())?;
+    let client_key = client.key;
+    // A query that does not parse, such as a repeated scope, is an invalid scope too.
+    let scope = query.map_or(Some(String::new()), |Query(query)| query.scope);
+    let scope = PowScope::from_query(scope.as_deref())?;
 
     ensure_not_banned(&state, &client_key, now).await?;
     enforce_rate_limit(&state, &client_key, Endpoint::Init, now).await?;
@@ -1136,10 +1386,24 @@ async fn init_handler(
             config.pow_rounds_view,
         ),
     };
+    // Creating gets harder while the store fills, so filling it up costs more than using it.
+    let fill_bits = match scope {
+        PowScope::Create => {
+            let notes = state.inner.notes.lock().await;
+            fill_level_bits(state.used_note_bytes(&notes), config.max_note_storage_bytes)
+                .max(fill_level_bits(notes.entries.len(), config.max_notes))
+        }
+        PowScope::View => 0,
+    };
+    // An upload may take the whole request deadline after its headers arrived.
+    let body_grace_secs = match scope {
+        PowScope::Create => config.request_timeout().as_secs(),
+        PowScope::View => BASE_REQUEST_TIMEOUT_SECS,
+    };
     let (challenge, spec, expires_at) = {
         let mut challenges = state.inner.challenges.lock().await;
         if challenges.len() >= state.config().max_active_challenges {
-            challenges.retain(|_, c| c.expires_at > now);
+            challenges.retain(|_, c| c.keep_until > now);
         }
 
         if challenges.len() >= state.config().max_active_challenges {
@@ -1152,17 +1416,14 @@ async fn init_handler(
         }
 
         let active_challenges = challenges.len();
-        let mut bits = base_bits;
-        if active_challenges > 2000 {
-            bits = bits.saturating_add(4);
-        } else if active_challenges > 800 {
-            bits = bits.saturating_add(3);
-        } else if active_challenges > 300 {
-            bits = bits.saturating_add(2);
-        } else if active_challenges > 100 {
-            bits = bits.saturating_add(1);
-        }
-        bits = bits.min(bits_max);
+        let load_bits = match active_challenges {
+            0..=100 => 0,
+            101..=300 => 1,
+            301..=800 => 2,
+            801..=2000 => 3,
+            _ => 4,
+        };
+        let bits = (base_bits + load_bits.max(fill_bits)).min(bits_max);
         let spec = PowSpec {
             bits,
             rounds,
@@ -1177,11 +1438,12 @@ async fn init_handler(
         challenges.insert(
             challenge.clone(),
             ChallengeEntry {
-                client_key: client_key.clone(),
+                client_key,
                 scope,
                 challenge_bytes,
                 spec,
                 expires_at,
+                keep_until: expires_at.saturating_add(body_grace_secs),
             },
         );
 
@@ -1216,15 +1478,15 @@ async fn init_handler(
 async fn create_note_handler(
     State(state): State<AppState>,
     Extension(config): Extension<Arc<AppConfig>>,
-    ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
-    Json(payload): Json<CreateNoteRequest>,
+    Extension(client): Extension<Client>,
+    payload: Result<Json<CreateNoteRequest>, JsonRejection>,
 ) -> Result<Json<CreateNoteResponse>, ApiError> {
+    let Json(payload) = payload?;
     let now = now_ts();
-    let client_ip = client_addr.ip();
-    let client_key = client_key_from_ip(state.config(), client_ip);
+    let client_key = &client.key;
 
-    ensure_not_banned(&state, &client_key, now).await?;
-    enforce_rate_limit(&state, &client_key, Endpoint::Create, now).await?;
+    ensure_not_banned(&state, client_key, now).await?;
+    enforce_rate_limit(&state, client_key, Endpoint::Create, now).await?;
     decode_b64url_exact(
         &payload.challenge,
         CHALLENGE_BYTES,
@@ -1276,16 +1538,15 @@ async fn create_note_handler(
     let (challenge_entry, nonce_bytes) = take_challenge(
         &state,
         &payload.challenge,
-        &client_key,
+        &client,
         PowScope::Create,
         &payload.nonce,
-        now,
     )
     .await?;
     let payload_hash = payload_hash_for_create(payload.ttl, &payload.blob);
 
     if !verify_pow(&state, &challenge_entry, nonce_bytes, payload_hash).await? {
-        register_pow_failure(&state, &client_key, now).await;
+        register_pow_failure(&state, client_key, now).await;
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_pow",
@@ -1293,7 +1554,7 @@ async fn create_note_handler(
         ));
     }
 
-    reset_pow_failures(&state, &client_key, now).await;
+    reset_pow_failures(&state, client_key, now).await;
 
     let nid = random_b64url(GENERATED_NID_BYTES);
     let expires_at = now.saturating_add(payload.ttl);
@@ -1303,12 +1564,18 @@ async fn create_note_handler(
         let current = state.inner.active_config.read().unwrap();
         let storage_limit = current.max_note_storage_bytes;
         if notes.entries.len() >= config.max_notes
-            || notes.blob_bytes.saturating_add(payload.blob.len()) > storage_limit
+            || state
+                .used_note_bytes(&notes)
+                .saturating_add(payload.blob.len())
+                > storage_limit
         {
             notes.remove_expired(now);
         }
         if notes.entries.len() >= config.max_notes
-            || notes.blob_bytes.saturating_add(payload.blob.len()) > storage_limit
+            || state
+                .used_note_bytes(&notes)
+                .saturating_add(payload.blob.len())
+                > storage_limit
         {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1339,26 +1606,26 @@ async fn create_note_handler(
     }))
 }
 
-#[derive(Clone, Copy)]
-struct StoredNoteSize(usize);
-
 async fn view_note_handler(
     State(state): State<AppState>,
-    ConnectInfo(client_addr): ConnectInfo<SocketAddr>,
-    Path(nid): Path<String>,
-    Json(payload): Json<ViewNoteRequest>,
+    Extension(client): Extension<Client>,
+    nid: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ViewNoteRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = now_ts();
-    let client_ip = client_addr.ip();
-    let client_key = client_key_from_ip(state.config(), client_ip);
+    let client_key = &client.key;
 
-    if !is_valid_nid(&nid) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_nid",
-            "note id format is invalid",
-        ));
-    }
+    let nid = match nid {
+        Ok(Path(nid)) if is_valid_nid(&nid) => nid,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_nid",
+                "note id format is invalid",
+            ));
+        }
+    };
+    let Json(payload) = payload?;
     decode_b64url_exact(
         &payload.challenge,
         CHALLENGE_BYTES,
@@ -1366,22 +1633,21 @@ async fn view_note_handler(
         "challenge must be 24 bytes base64url",
     )?;
 
-    ensure_not_banned(&state, &client_key, now).await?;
-    enforce_rate_limit(&state, &client_key, Endpoint::View, now).await?;
+    ensure_not_banned(&state, client_key, now).await?;
+    enforce_rate_limit(&state, client_key, Endpoint::View, now).await?;
 
     let (challenge_entry, nonce_bytes) = take_challenge(
         &state,
         &payload.challenge,
-        &client_key,
+        &client,
         PowScope::View,
         &payload.nonce,
-        now,
     )
     .await?;
     let payload_hash = payload_hash_for_view(&nid);
 
     if !verify_pow(&state, &challenge_entry, nonce_bytes, payload_hash).await? {
-        register_pow_failure(&state, &client_key, now).await;
+        register_pow_failure(&state, client_key, now).await;
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_pow",
@@ -1397,8 +1663,10 @@ async fn view_note_handler(
     )?;
     let provided_view_token_hash = sha256_bytes(&view_token_bytes);
 
-    let mut note = {
+    let (mut note, delivery) = {
         let mut notes = state.inner.notes.lock().await;
+        // The proof and this lock may have taken a while; an expired note must not be returned.
+        let now = now_ts();
         let Some(existing) = notes.entries.get(&nid) else {
             return Err(ApiError::new(StatusCode::GONE, "gone", "note is gone"));
         };
@@ -1409,12 +1677,14 @@ async fn view_note_handler(
         if !constant_time_eq_32(&existing.view_token_hash, &provided_view_token_hash) {
             return Err(ApiError::new(StatusCode::GONE, "gone", "note is gone"));
         }
-        notes
+        let delivery = Delivery::new(&state, existing.blob.len());
+        let note = notes
             .remove(&nid)
-            .ok_or_else(|| ApiError::new(StatusCode::GONE, "gone", "note is gone"))?
+            .ok_or_else(|| ApiError::new(StatusCode::GONE, "gone", "note is gone"))?;
+        (note, delivery)
     };
 
-    reset_pow_failures(&state, &client_key, now).await;
+    reset_pow_failures(&state, client_key, now).await;
 
     // Move the ciphertext out so the store's copy (and its token hash) is zeroized right here;
     // the response copy is zeroized after serialization by SecretString.
@@ -1422,7 +1692,7 @@ async fn view_note_handler(
     drop(note);
 
     Ok((
-        Extension(StoredNoteSize(blob.len())),
+        Extension(Arc::new(delivery)),
         Json(ViewNoteResponse {
             ok: true,
             blob: SecretString(blob),
@@ -1719,10 +1989,9 @@ fn decode_pow_nonce(value: &str, spec: &PowSpec) -> Result<Vec<u8>, ApiError> {
 async fn take_challenge(
     state: &AppState,
     challenge: &str,
-    client_key: &str,
+    client: &Client,
     scope: PowScope,
     nonce: &str,
-    now: u64,
 ) -> Result<(ChallengeEntry, Vec<u8>), ApiError> {
     // (error, counts as a PoW failure)
     let outcome: Result<(ChallengeEntry, Vec<u8>), (ApiError, bool)> = {
@@ -1736,7 +2005,7 @@ async fn take_challenge(
                 ),
                 false,
             )),
-            Some(entry) if entry.client_key != client_key => Err((
+            Some(entry) if entry.client_key != client.key => Err((
                 ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "challenge_client_mismatch",
@@ -1744,7 +2013,7 @@ async fn take_challenge(
                 ),
                 true,
             )),
-            Some(entry) if entry.expires_at <= now => Err((
+            Some(entry) if entry.expires_at <= client.request_received_at => Err((
                 ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "challenge_expired",
@@ -1781,7 +2050,7 @@ async fn take_challenge(
         Ok(taken) => Ok(taken),
         Err((err, counts_as_failure)) => {
             if counts_as_failure {
-                register_pow_failure(state, client_key, now).await;
+                register_pow_failure(state, &client.key, now_ts()).await;
             }
             Err(err)
         }
@@ -1857,16 +2126,16 @@ async fn verify_pow(
         )
         .with_retry_after(5)
     };
-    let _permit = state
-        .inner
-        .pow_verify_permits
-        .acquire()
+    let permit = Arc::clone(&state.inner.pow_verify_permits)
+        .acquire_owned()
         .await
         .map_err(|_| busy())?;
     let challenge = entry.challenge_bytes.clone();
     let spec = entry.spec;
     let started = std::time::Instant::now();
     let verified = tokio::task::spawn_blocking(move || {
+        // A cancelled request does not stop this work, so the permit belongs to it.
+        let _permit = permit;
         verify_pow_argon2id(&challenge, &nonce, &payload_hash, &spec)
     })
     .await
@@ -1912,6 +2181,23 @@ fn has_leading_zero_bits(digest: &[u8], bits: u8) -> bool {
         .get(full_bytes)
         .map(|b| (b & mask) == 0)
         .unwrap_or(false)
+}
+
+/// The address to count: the peer, or behind declared proxies the last `X-Forwarded-For` hop
+/// that no declared proxy owns. Hops further left are the caller's own claims.
+fn client_ip(trusted: &[Network], peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let mut ip = peer.to_canonical();
+    let hops = headers.get_all("x-forwarded-for").iter().rev();
+    for hop in hops.flat_map(|value| value.to_str().unwrap_or_default().rsplit(',')) {
+        if !trusted.iter().any(|network| network.contains(ip)) {
+            break;
+        }
+        let Ok(next) = hop.trim().parse::<IpAddr>() else {
+            break;
+        };
+        ip = next.to_canonical();
+    }
+    ip
 }
 
 /// One subscriber usually holds a whole IPv6 /64, so all of it counts as one client.
@@ -2041,6 +2327,47 @@ mod tests {
         assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
     }
 
+    #[test]
+    fn forwarded_addresses_count_only_behind_a_declared_proxy() {
+        let networks: Vec<Network> = ["127.0.0.1", "10.0.0.0/8", "fd00::/8"]
+            .map(|raw| raw.parse().unwrap())
+            .into();
+        let ip = |trusted: &[Network], peer: &str, forwarded: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in forwarded {
+                headers.append("x-forwarded-for", value.parse().unwrap());
+            }
+            client_ip(trusted, peer.parse().unwrap(), &headers).to_string()
+        };
+        // Nothing declared, or a peer that is no declared proxy: the header is a mere claim.
+        assert_eq!(ip(&[], "127.0.0.1", &["198.51.100.7"]), "127.0.0.1");
+        assert_eq!(ip(&networks, "192.0.2.1", &["198.51.100.7"]), "192.0.2.1");
+        // The caller's own entries stand to the left of what the proxies appended.
+        let spoofed = ["203.0.113.5, 198.51.100.7", "10.1.2.3"];
+        assert_eq!(ip(&networks, "::ffff:127.0.0.1", &spoofed), "198.51.100.7");
+        assert_eq!(ip(&networks, "fd12::1", &["2001:db8::9"]), "2001:db8::9");
+        assert_eq!(ip(&networks, "10.0.0.1", &["10.0.0.2"]), "10.0.0.2");
+        assert_eq!(ip(&networks, "10.0.0.1", &[]), "10.0.0.1");
+        assert_eq!(
+            ip(&networks, "10.0.0.1", &["198.51.100.7, bad"]),
+            "10.0.0.1"
+        );
+        for all in ["0.0.0.0/0", "::/0"] {
+            let network: Network = all.parse().unwrap();
+            assert!(network.contains(network.address));
+        }
+        for bad in [
+            "",
+            "proxy.example",
+            "10.0.0.0/33",
+            "::/129",
+            "10.0.0.0/",
+            "10.0.0.0/8/8",
+        ] {
+            assert!(bad.parse::<Network>().is_err(), "accepted {bad:?}");
+        }
+    }
+
     /// Argon2id with the smallest supported memory and one round, so handler tests stay fast
     /// in debug builds; difficulty-specific tests raise bits and rounds explicitly.
     fn test_config() -> AppConfig {
@@ -2066,6 +2393,7 @@ mod tests {
             max_note_storage_bytes: 64 * 1024 * 1024,
             max_concurrent_api_requests: 64,
             max_tracking_entries: DEFAULT_MAX_TRACKING_ENTRIES,
+            trusted_proxies: Vec::new(),
             pow_fail_window_secs: 600,
             ban_short_secs: 300,
             cleanup_interval_secs: 30,
@@ -2075,6 +2403,10 @@ mod tests {
                 view_per_minute: 100,
             },
         }
+    }
+
+    fn test_peer() -> ConnectInfo<SocketAddr> {
+        ConnectInfo("203.0.113.10:40000".parse().unwrap())
     }
 
     async fn send_json(
@@ -2294,6 +2626,308 @@ mod tests {
         );
     }
 
+    /// A request whose body never arrives; it stays open until the returned task is aborted.
+    fn stalled_request(app: &Router, uri: &str, ip: &str) -> tokio::task::JoinHandle<StatusCode> {
+        let (app, uri) = (app.clone(), uri.to_owned());
+        let addr = SocketAddr::new(ip.parse().unwrap(), 40_000);
+        tokio::spawn(async move {
+            let (_sender, body) = Channel::<Bytes>::new(1);
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .extension(ConnectInfo(addr))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::new(body))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        })
+    }
+
+    #[tokio::test]
+    async fn stalled_bodies_of_one_client_leave_the_api_open_to_others() {
+        let mut config = test_config();
+        config.max_concurrent_api_requests = 8;
+        let app = build_router(AppState::new(config));
+        let stalled = "203.0.113.66";
+        let view = format!("/api/v1/notes/{}/view", "A".repeat(GENERATED_NID_B64_LEN));
+        let mut open = Vec::new();
+        for _ in 0..8 {
+            open.push(stalled_request(&app, &view, stalled));
+            open.push(stalled_request(&app, "/api/v1/notes", stalled));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (status, _, _) = send_json(&app, Method::GET, "/info", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            create_test_note(&app, &fake_aes_blob(b"other client"))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, headers, body) = send_json_as(
+            &app,
+            Method::POST,
+            "/api/v1/notes",
+            Some(json!({})),
+            stalled,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"]["code"], "rate_limited");
+        assert!(headers.contains_key(header::RETRY_AFTER));
+
+        for task in open {
+            task.abort();
+            let _ = task.await;
+        }
+        let (status, _, body) = send_json_as(
+            &app,
+            Method::POST,
+            "/api/v1/notes",
+            Some(json!({})),
+            stalled,
+        )
+        .await;
+        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_get_the_documented_error_envelope() {
+        let app = build_router(AppState::new(test_config()));
+        let nid = "A".repeat(GENERATED_NID_B64_LEN);
+        let view = format!("/api/v1/notes/{nid}/view");
+        for (method, uri, content_type, body, status, code) in [
+            (
+                Method::POST,
+                "/api/v1/notes",
+                "application/json",
+                "{",
+                400,
+                "invalid_request",
+            ),
+            (
+                Method::POST,
+                "/api/v1/notes",
+                "application/json",
+                "{}",
+                422,
+                "invalid_request",
+            ),
+            (
+                Method::POST,
+                view.as_str(),
+                "text/plain",
+                "{}",
+                415,
+                "invalid_request",
+            ),
+            (
+                Method::GET,
+                "/api/v1/init?scope=view&scope=view",
+                "",
+                "",
+                400,
+                "invalid_scope",
+            ),
+            (
+                Method::POST,
+                "/api/v1/notes/%ff/view",
+                "application/json",
+                "{}",
+                400,
+                "invalid_nid",
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .extension(test_peer())
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{uri} {body}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| panic!("{uri} {body}: not JSON: {bytes:?}"));
+            assert_eq!(parsed["ok"], false);
+            assert_eq!(parsed["error"]["code"], code, "{uri} {body}");
+        }
+    }
+
+    /// Opens a read of `nid` and returns the response before anything of its body is read.
+    async fn open_view(app: &Router, nid: &str) -> Response {
+        let (challenge, spec) = init_once(app, "view").await;
+        let nonce = solve_pow_for_view(&challenge, spec, nid);
+        let body = json!({
+            "challenge": challenge, "nonce": nonce, "view_token": test_view_token()
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/notes/{nid}/view"))
+            .extension(test_peer())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_note_counts_against_the_budget_until_its_response_is_gone() {
+        let blob = URL_SAFE_NO_PAD.encode(vec![7u8; 30_000]);
+        for signing_key in [None, Some(SigningKey::from_bytes(&[7; 32]))] {
+            let mut config = test_config();
+            config.max_note_storage_bytes = blob.len();
+            let app = build_router(AppState::with_signing_key(config, signing_key));
+            let (status, body) = create_test_note(&app, &blob).await;
+            assert_eq!(status, StatusCode::OK);
+            let nid = body["nid"].as_str().unwrap();
+
+            let unread = open_view(&app, nid).await;
+            assert_eq!(unread.status(), StatusCode::OK);
+            assert_eq!(
+                create_test_note(&app, &blob).await.0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "an unread response still holds the note's memory"
+            );
+            drop(unread);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (status, body) = create_test_note(&app, &blob).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let read = open_view(&app, body["nid"].as_str().unwrap()).await;
+            let length = read.headers()[header::CONTENT_LENGTH].clone();
+            let bytes = read.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(length.to_str().unwrap(), bytes.len().to_string());
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["blob"], blob);
+            assert_eq!(create_test_note(&app, &blob).await.0, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_stops_reading_loses_the_note_at_the_deadline() {
+        let state = AppState::new(test_config());
+        let used = || state.inner.delivering_bytes.load(Ordering::Relaxed);
+        let body = Bytes::from(vec![7u8; 4 * DELIVERY_CHUNK_BYTES]);
+        let delivery = Arc::new(Delivery::new(&state, body.len()));
+        let stalled = deliver(body, delivery, Duration::from_millis(50));
+        assert_eq!(used(), 4 * DELIVERY_CHUNK_BYTES);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(used(), 0, "the deadline frees the budget without any read");
+        assert!(
+            stalled.collect().await.is_err(),
+            "a cut-off body must not look complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_challenge_is_judged_by_the_arrival_of_the_request_not_the_end_of_its_upload() {
+        let mut config = test_config();
+        config.challenge_ttl_secs = 2;
+        let state = AppState::new(config);
+        let app = build_router(state.clone());
+        let (challenge, spec) = init_once(&app, "create").await;
+        let blob = fake_aes_blob(b"slow upload");
+        let body = json!({
+            "alg": NOTE_ALG, "challenge": challenge, "ttl": NOTE_TTLS[0], "blob": blob,
+            "nonce": solve_pow_for_create(&challenge, spec, NOTE_TTLS[0], &blob),
+            "view_token": test_view_token()
+        })
+        .to_string();
+        let (mut sender, channel) = Channel::<Bytes>::new(1);
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/notes")
+            .extension(test_peer())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::new(channel))
+            .unwrap();
+        let upload = tokio::spawn(app.clone().oneshot(request));
+        tokio::time::sleep(Duration::from_millis(3100)).await;
+        state.cleanup_expired(now_ts()).await;
+        sender.send_data(Bytes::from(body)).await.unwrap();
+        drop(sender);
+        assert_eq!(
+            upload.await.unwrap().unwrap().status(),
+            StatusCode::OK,
+            "the upload began while the challenge was valid"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_that_expires_while_the_read_waits_is_not_returned() {
+        let state = AppState::new(test_config());
+        let app = build_router(state.clone());
+        let (_, body) = create_test_note(&app, &fake_aes_blob(b"about to expire")).await;
+        let nid = body["nid"].as_str().unwrap().to_owned();
+        let mut notes = state.inner.notes.lock().await;
+        notes.entries.get_mut(&nid).unwrap().expires_at = now_ts() + 1;
+        let read = tokio::spawn({
+            let (app, nid) = (app.clone(), nid.clone());
+            async move { open_view(&app, &nid).await.status() }
+        });
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        drop(notes);
+        assert_eq!(read.await.unwrap(), StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_verification_keeps_its_permit_until_the_work_ends() {
+        let mut config = test_config();
+        config.pow_verify_concurrency = 1;
+        let state = AppState::new(config);
+        let entry = ChallengeEntry {
+            client_key: String::new(),
+            scope: PowScope::Create,
+            challenge_bytes: vec![1; CHALLENGE_BYTES],
+            spec: PowSpec {
+                bits: 1,
+                rounds: 1,
+                m_kib: POW_ARGON2_M_KIB_MAX,
+                t_cost: 2,
+            },
+            expires_at: u64::MAX,
+            keep_until: u64::MAX,
+        };
+        let verification = verify_pow(&state, &entry, vec![0; POW_NONCE_BYTES], [0; 32]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), verification)
+                .await
+                .is_err(),
+            "the evaluation must outlast the abandoned request"
+        );
+        let permits = &state.inner.pow_verify_permits;
+        assert_eq!(permits.available_permits(), 0, "Argon2id is still running");
+        let _finished = tokio::time::timeout(Duration::from_secs(60), permits.acquire())
+            .await
+            .expect("the permit returns when the work ends")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn creation_gets_harder_as_the_store_fills() {
+        let blob = fake_aes_blob(b"fill level");
+        let mut config = test_config();
+        config.pow_bits_create_max = 5;
+        config.max_note_storage_bytes = blob.len() * 10;
+        let state = AppState::new(config);
+        let app = build_router(state.clone());
+        let mut bits = Vec::new();
+        for _ in 0..10 {
+            state.inner.challenges.lock().await.clear();
+            bits.push(init_once(&app, "create").await.1.bits);
+            assert_eq!(create_test_note(&app, &blob).await.0, StatusCode::OK);
+        }
+        assert_eq!(bits, [1, 1, 1, 1, 1, 2, 2, 2, 3, 4]);
+        assert_eq!(
+            init_once(&app, "view").await.1.bits,
+            1,
+            "reading stays easy"
+        );
+    }
+
     #[tokio::test]
     async fn request_body_limit_applies_before_json_parsing() {
         let mut config = test_config();
@@ -2324,9 +2958,7 @@ mod tests {
         let request = Request::builder()
             .method(Method::GET)
             .uri(target)
-            .extension(ConnectInfo(
-                "203.0.113.10:40000".parse::<SocketAddr>().unwrap(),
-            ))
+            .extension(test_peer())
             .header(REQUEST_ID_HEADER, &request_id)
             .body(Body::from(request_body.as_slice()))
             .unwrap();
@@ -2418,6 +3050,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/info")
+                    .extension(test_peer())
                     .header(
                         REQUEST_ID_HEADER,
                         fixture["context"]["requestId"].as_str().unwrap(),
@@ -3045,6 +3678,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clients_behind_a_declared_proxy_are_limited_separately() {
+        for (trusted, second_client) in [
+            (Vec::new(), StatusCode::TOO_MANY_REQUESTS),
+            (vec!["203.0.113.10".parse().unwrap()], StatusCode::OK),
+        ] {
+            let mut config = test_config();
+            config.rate_limits.init_per_minute = 1;
+            config.trusted_proxies = trusted;
+            let app = build_router(AppState::new(config));
+            for (forwarded, expected) in [
+                ("198.51.100.1", StatusCode::OK),
+                ("198.51.100.2", second_client),
+                ("198.51.100.1", StatusCode::TOO_MANY_REQUESTS),
+            ] {
+                let request = Request::builder()
+                    .uri("/api/v1/init")
+                    .extension(test_peer())
+                    .header("x-forwarded-for", forwarded)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), expected, "{forwarded}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn info_endpoint_returns_anonymous_aggregate_data() {
         let state = AppState::new(test_config());
         let app = build_router(state);
@@ -3479,6 +4139,7 @@ mod tests {
             ("POW_BITS", "lots"),
             ("POW_BITS_MAX", "lots"),
             ("PUBLISH_PASSPORT", "maybe"),
+            ("TRUSTED_PROXIES", "10.0.0.1, proxy"),
         ] {
             let error = config(name, value).unwrap_err();
             assert!(error.starts_with(name), "{error}");
@@ -3490,7 +4151,15 @@ mod tests {
         assert_eq!(config("MAX_FILE_BYTES", "").unwrap().max_file_bytes, 0);
         assert_eq!(config("POW_BITS", "5").unwrap().pow_bits_create, 5);
         assert!(!config("PUBLISH_PASSPORT", "off").unwrap().publish_passport);
+        assert_eq!(
+            config("TRUSTED_PROXIES", "10.0.0.1, fd00::/8")
+                .unwrap()
+                .trusted_proxies
+                .len(),
+            2
+        );
         let defaults = AppConfig::from_vars(|_| None).unwrap();
+        assert!(defaults.trusted_proxies.is_empty());
         assert_eq!(defaults.rate_limits.create_per_minute, 30);
     }
 
@@ -3792,9 +4461,7 @@ mod tests {
                 .method(method.clone())
                 .uri("/.well-known/api-catalog")
                 .header(header::HOST, "notes.example.com")
-                .extension(ConnectInfo(
-                    "203.0.113.10:40000".parse::<SocketAddr>().unwrap(),
-                ))
+                .extension(test_peer())
                 .body(Body::empty())
                 .unwrap();
             let response = app.oneshot(request).await.unwrap();
