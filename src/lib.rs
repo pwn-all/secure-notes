@@ -1445,7 +1445,7 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
 
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"),
+        HeaderValue::from_static("max-age=63072000"),
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -1921,9 +1921,17 @@ fn has_leading_zero_bits(digest: &[u8], bits: u8) -> bool {
         .unwrap_or(false)
 }
 
+/// One subscriber usually holds a whole IPv6 /64, so all of it counts as one client.
+fn client_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
 fn client_key_from_ip(config: &AppConfig, ip: IpAddr) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(ip.to_string().as_bytes());
+    hasher.update(client_network(ip).to_string().as_bytes());
     hasher.update(&config.server_salt);
     URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
@@ -2038,6 +2046,15 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tower::ServiceExt;
+
+    #[test]
+    fn ipv6_clients_are_counted_by_network_and_mapped_ipv4_as_ipv4() {
+        let key = |ip: &str| client_key_from_ip(&test_config(), ip.parse().unwrap());
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
+        assert_ne!(key("192.0.2.1"), key("192.0.2.2"));
+    }
 
     /// Argon2id with the smallest supported memory and one round, so handler tests stay fast
     /// in debug builds; difficulty-specific tests raise bits and rounds explicitly.
@@ -2539,9 +2556,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers.get(header::STRICT_TRANSPORT_SECURITY),
-            Some(&HeaderValue::from_static(
-                "max-age=63072000; includeSubDomains; preload"
-            ))
+            Some(&HeaderValue::from_static("max-age=63072000"))
         );
         assert_eq!(
             headers.get(header::X_FRAME_OPTIONS),
