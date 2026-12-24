@@ -27,10 +27,12 @@ LETSENCRYPT_DIR="${LETSENCRYPT_DIR:-/etc/letsencrypt/live}"
 CERT_PATH="${LETSENCRYPT_DIR}/${DOMAIN}/fullchain.pem"
 KEY_PATH="${LETSENCRYPT_DIR}/${DOMAIN}/privkey.pem"
 
-# Unexpired, and not a Let's Encrypt test certificate unless that is what was asked for.
+# Unexpired, with its own key, and not a Let's Encrypt test certificate unless that is what was asked for.
 usable_certificate() {
-  [[ -s "${CERT_PATH}" && -s "${KEY_PATH}" ]] || return 1
+  local public
   openssl x509 -noout -checkend 0 -in "${CERT_PATH}" >/dev/null 2>&1 || return 1
+  public="$(openssl pkey -pubout -in "${KEY_PATH}" 2>/dev/null)" || return 1
+  [[ "$(openssl x509 -noout -pubkey -in "${CERT_PATH}")" == "$public" ]] || return 1
   [[ "${LETSENCRYPT_STAGING:-0}" == "1" || "$(openssl x509 -noout -issuer -in "${CERT_PATH}")" != *STAGING* ]]
 }
 
@@ -95,11 +97,33 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   cp "${REPO_ROOT}/.env.example" "${ENV_FILE}"
 fi
 
+# The server's reading of .env: spaces and "export" may surround a name, and its first line counts.
+is_assignment() {
+  [[ "$1" =~ ^[[:space:]]*(export[[:space:]]+)?"$2"[[:space:]]*= ]]
+}
+
+env_value() {
+  local key="$1" line value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    is_assignment "$line" "$key" || continue
+    value="${line#*=}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    case "$value" in
+      \"*) value="${value#\"}"; value="${value%%\"*}" ;;
+      \'*) value="${value#\'}"; value="${value%%\'*}" ;;
+      \#*) value="" ;;
+      *) value="${value%%[[:space:]]*}" ;;
+    esac
+    printf '%s' "$value"
+    return
+  done < "${ENV_FILE}"
+}
+
 set_env_var() {
   local key="$1" val="$2" line found=0 temporary
   temporary="$(mktemp "${ENV_FILE}.XXXXXX")"
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == "${key}="* ]]; then
+    if [[ "$found" == 0 ]] && is_assignment "$line" "$key"; then
       printf '%s=%s\n' "$key" "$val"
       found=1
     else
@@ -114,10 +138,11 @@ set_env_var() {
 set_env_var "TLS_CERT_PATH" "${CERT_PATH}"
 set_env_var "TLS_KEY_PATH"  "${KEY_PATH}"
 # Keep a public port the operator added to the same host.
-grep -Eiq "^PUBLIC_HOST=${DOMAIN//./\\.}:[0-9]+[[:space:]]*$" "${ENV_FILE}" || set_env_var "PUBLIC_HOST" "${DOMAIN}"
+public_host="$(env_value PUBLIC_HOST)"
+[[ "${public_host,,}" =~ ^"${DOMAIN,,}":[0-9]+$ ]] || set_env_var "PUBLIC_HOST" "${DOMAIN}"
 
 # Without a stored key every restart makes a new one, which returning browsers refuse.
-if [[ -z "${SIGNING_KEY:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?SIGNING_KEY=[^[:space:]]' "${ENV_FILE}"; then
+if [[ -z "${SIGNING_KEY:-}" && -z "$(env_value SIGNING_KEY)" ]]; then
   set_env_var "SIGNING_KEY" "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
   echo "A new signing key was stored in ${ENV_FILE}. Back it up privately and never share it."
 fi

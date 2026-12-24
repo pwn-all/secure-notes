@@ -3,23 +3,8 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, readdirSync, rmSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { tmpdir } = require('node:os');
-const { spawnSync, execFileSync } = require('node:child_process');
-
-const EXPIRED_CERTIFICATE = `-----BEGIN CERTIFICATE-----
-MIIBgzCCASmgAwIBAgIUaGeUeBciuCpS7UqneBMHQEFl/qYwCgYIKoZIzj0EAwIw
-FzEVMBMGA1UEAwwMZXhhbXBsZS50ZXN0MB4XDTIwMDEwMTAwMDAwMFoXDTIwMDEw
-MjAwMDAwMFowFzEVMBMGA1UEAwwMZXhhbXBsZS50ZXN0MFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAEifAj1XwNfd0Q9Smdb6408E45ih50opgPJ+220k5Kp3XQYZHi
-dYJYMx7UgqjNiWwRwGwgz5EvPDI3YtkIBvgeL6NTMFEwHQYDVR0OBBYEFMDNW0lF
-RWbG8l8Qzqog3j5SaFSiMB8GA1UdIwQYMBaAFMDNW0lFRWbG8l8Qzqog3j5SaFSi
-MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAOy46XCQRbjk5U32
-X5MpGEI7oflTpbMvJvO8Bgsex/BoAiAEYnOvMgqjnkqjMQ78vG9Hi6DMzruihbTz
-7in1QhUa8g==
------END CERTIFICATE-----
-`;
-const certificate = issuer => execFileSync('openssl', ['req', '-x509', '-newkey', 'ec',
-  '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', '/dev/null', '-days', '30',
-  '-subj', `/O=${issuer}/CN=example.test`], { stdio: ['ignore', 'pipe', 'ignore'] });
+const { spawnSync } = require('node:child_process');
+const { certificate } = require('./fixtures/certificates.cjs');
 
 // Exercise the real shell branches without needing root or Linux capabilities.
 // Absolute runtime/ACME paths are relocated into a private temporary directory;
@@ -63,6 +48,7 @@ exec "$@"
 `, { mode: 0o755 });
   writeFileSync(join(bin, 'certbot'), `#!/usr/bin/env bash
 printf 'certbot:%s\\n' "$*" >> "$HARNESS_LOG"
+[[ -z "\${ISSUED:-}" ]] || cp "$ISSUED"/* "${sources}/"
 exit "\${CERTBOT_FAILS:-0}"
 `, { mode: 0o755 });
   writeFileSync(join(directory, 'secure_notes'), `#!/usr/bin/env bash
@@ -125,10 +111,18 @@ test('explicit nonroot certificates execute without certificate copying or privi
   } finally { h.dispose(); }
 });
 
+const AUTOMATIC = { TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test' };
+function put(directory, { cert, key }) {
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, 'fullchain.pem'), cert);
+  writeFileSync(join(directory, 'privkey.pem'), key);
+}
+
 test('automatic TLS setup passes staging safely and drops privileges before executing server', () => {
   const h = harness();
   try {
-    const result = h.run({ TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test', LETSENCRYPT_STAGING: '1' });
+    put(h.sources, certificate("(STAGING) Let's Encrypt"));
+    const result = h.run({ ...AUTOMATIC, LETSENCRYPT_STAGING: '1' });
     assert.equal(result.status, 0, result.stderr);
     assert.match(h.log(), /certbot:certonly .* --email admin@example.test -d example.test --staging/);
     assert.match(h.log(), /setpriv:/);
@@ -136,42 +130,45 @@ test('automatic TLS setup passes staging safely and drops privileges before exec
   } finally { h.dispose(); }
 });
 
-test('a failed renewal keeps serving a certificate that still works and stops otherwise', () => {
+test('a certificate that cannot be served never replaces the copies in use, whatever certbot reports', () => {
   const h = harness();
   try {
-    const env = { TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test', CERTBOT_FAILS: '1' };
-    const run = (pem, extra = {}) => {
-      writeFileSync(join(h.sources, 'fullchain.pem'), pem);
-      return h.run({ ...env, ...extra });
-    };
-    const kept = run(certificate('Test CA'));
+    const working = certificate('Test CA'), staging = certificate("(STAGING) Let's Encrypt");
+    put(h.sources, working);
+    assert.equal(h.run({ ...AUTOMATIC, CERTBOT_FAILS: '0' }).status, 0);
+    const kept = h.run({ ...AUTOMATIC, CERTBOT_FAILS: '1' });
     assert.equal(kept.status, 0, kept.stderr);
     assert.match(kept.stderr, /WARNING: certbot failed/);
-    const staging = certificate("(STAGING) Let's Encrypt");
-    assert.equal(run(staging, { LETSENCRYPT_STAGING: '1' }).status, 0);
-    for (const unusable of [EXPIRED_CERTIFICATE, staging, 'no certificate']) {
-      const stopped = run(unusable);
-      assert.equal(stopped.status, 1);
-      assert.match(stopped.stderr, /no usable certificate for example\.test/);
+    put(h.sources, staging);
+    assert.equal(h.run({ ...AUTOMATIC, CERTBOT_FAILS: '1', LETSENCRYPT_STAGING: '1' }).status, 0);
+    put(h.sources, working);
+    assert.equal(h.run(AUTOMATIC).status, 0);
+    for (const unusable of [certificate('Test CA', { expired: true }), staging, { ...working, cert: 'no certificate' }, { ...working, key: staging.key }, { ...working, key: '' }]) {
+      put(h.sources, unusable);
+      for (const [fails, args] of [['0', []], ['1', []], ['0', ['--reload-tls']]]) {
+        const stopped = h.run({ ...AUTOMATIC, CERTBOT_FAILS: fails }, args);
+        assert.equal(stopped.status, 1);
+        assert.match(stopped.stderr, /no usable certificate with its key for example\.test/);
+        assert.equal(readFileSync(join(h.runtime, 'fullchain.pem'), 'utf8'), working.cert);
+      }
     }
-    rmSync(join(h.sources, 'privkey.pem'));
-    const missing = run(certificate('Test CA'));
-    assert.equal(missing.status, 1);
-    assert.match(missing.stderr, /did not provide readable TLS files/);
+    assert.ok(!h.log().includes('kill:'));
   } finally { h.dispose(); }
 });
 
 test('switching from the staging CA to production replaces the test certificate', () => {
   const h = harness();
   try {
-    const env = { TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test' };
-    writeFileSync(join(h.sources, 'fullchain.pem'), certificate("(STAGING) Let's Encrypt"));
-    h.run({ ...env, LETSENCRYPT_STAGING: '1' });
+    const issued = join(h.directory, 'issued'), real = certificate('Test CA');
+    put(h.sources, certificate("(STAGING) Let's Encrypt"));
+    put(issued, real);
+    h.run({ ...AUTOMATIC, LETSENCRYPT_STAGING: '1' });
     assert.ok(!h.log().includes('--force-renewal'));
-    h.run(env);
+    assert.equal(h.run({ ...AUTOMATIC, ISSUED: issued }).status, 0);
     assert.equal(h.log().split('--force-renewal').length - 1, 1);
-    writeFileSync(join(h.sources, 'fullchain.pem'), certificate('Test CA'));
-    h.run(env);
+    assert.equal(readFileSync(join(h.runtime, 'fullchain.pem'), 'utf8'), real.cert);
+    assert.equal(readFileSync(join(h.runtime, 'privkey.pem'), 'utf8'), real.key);
+    h.run(AUTOMATIC);
     assert.equal(h.log().split('--force-renewal').length - 1, 1, 'a working certificate is kept');
   } finally { h.dispose(); }
 });

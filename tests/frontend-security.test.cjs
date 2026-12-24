@@ -7,6 +7,7 @@ const { spawnSync } = require('node:child_process');
 const vm = require('node:vm');
 const { createHash, webcrypto } = require('node:crypto');
 const fixture = require('./fixtures/signed-response.json');
+const { certificate } = require('./fixtures/certificates.cjs');
 
 const POW = { alg: 'argon2id-leading-zero-bits', bits: 4, rounds: 4, params: { m_kib: 4096, t: 1, p: 1, tag_bytes: 32, nonce_bytes: 8 } };
 
@@ -1201,13 +1202,14 @@ test('the page, manifest and service worker registration use only relative paths
 test('certificate setup creates a private env file and safely preserves existing values', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'secnote-setup-'));
   try {
-    const certificate = issuer => spawnSync('openssl', ['req', '-x509', '-newkey', 'ec',
-      '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', '/dev/null', '-days', '30',
-      '-subj', `/O=${issuer}/CN=example.test`], { encoding: 'utf8' }).stdout;
+    const put = (folder, { cert, key }) => {
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, 'fullchain.pem'), cert);
+      writeFileSync(join(folder, 'privkey.pem'), key);
+    };
+    const real = certificate('Test CA'), staging = certificate("(STAGING) Let's Encrypt");
     const certificates = join(directory, 'certs&backup|local');
-    mkdirSync(join(certificates, 'example.test'), { recursive: true });
-    writeFileSync(join(certificates, 'example.test/fullchain.pem'), certificate('Test CA'));
-    writeFileSync(join(certificates, 'example.test/privkey.pem'), 'test key');
+    put(join(certificates, 'example.test'), real);
     const envFile = join(directory, '.env');
     const env = { ...process.env, ENV_FILE: envFile, LETSENCRYPT_DIR: certificates };
     delete env.SIGNING_KEY;
@@ -1236,10 +1238,26 @@ test('certificate setup creates a private env file and safely preserves existing
     assert.ok(contents.includes('TLS_CERT_PATH=' + join(certificates, 'example.test/fullchain.pem')));
     assert.ok(contents.includes('TLS_KEY_PATH=' + join(certificates, 'example.test/privkey.pem')));
     // The public port an operator added survives a rerun; another host does not.
-    for (const [before, after] of [['example.test:443', 'example.test:443'], ['old.test:443', 'example.test']]) {
+    for (const [before, after] of [['example.test:443', 'example.test:443'], ['old.test:443', 'example.test'], ['"Example.test:443" # public', '"Example.test:443" # public']]) {
       writeFileSync(envFile, 'SIGNING_KEY=test-only-placeholder\nPUBLIC_HOST=' + before + '\n');
       setup();
       assert.equal(readFileSync(envFile, 'utf8').match(/^PUBLIC_HOST=.*$/mg).join(), 'PUBLIC_HOST=' + after);
+    }
+    // The file is read as the server reads it: quotes, comments and "export" are not part of a value.
+    for (const empty of ['SIGNING_KEY=', 'SIGNING_KEY=""', "SIGNING_KEY=''", 'export SIGNING_KEY = # later']) {
+      writeFileSync(envFile, empty + '\nexport TLS_KEY_PATH="old"\n');
+      setup();
+      const lines = readFileSync(envFile, 'utf8').trim().split('\n');
+      assert.match(lines[0], /^SIGNING_KEY=[\w-]{43}$/, empty);
+      assert.equal(lines[1], 'TLS_KEY_PATH=' + join(certificates, 'example.test/privkey.pem'), 'the first assignment is the one that counts');
+    }
+    writeFileSync(envFile, 'SIGNING_KEY=\nSIGNING_KEY=unused-older-one\n');
+    setup();
+    assert.match(readFileSync(envFile, 'utf8'), /^SIGNING_KEY=[\w-]{43}\nSIGNING_KEY=unused-older-one\n/);
+    for (const kept of ['SIGNING_KEY="test-only"', "export SIGNING_KEY='test-only'"]) {
+      writeFileSync(envFile, kept + '\n');
+      setup();
+      assert.equal(readFileSync(envFile, 'utf8').match(/^.*SIGNING_KEY.*$/mg).join(), kept);
     }
     const symlink = join(directory, 'linked.env');
     symlinkSync(envFile, symlink);
@@ -1249,20 +1267,23 @@ test('certificate setup creates a private env file and safely preserves existing
 
     // A test certificate is not good enough for production, and .env is written only after
     // certbot delivered a usable pair to the directory the script will point at.
-    writeFileSync(join(certificates, 'example.test/fullchain.pem'), certificate("(STAGING) Let's Encrypt"));
+    put(join(certificates, 'example.test'), staging);
     assert.equal(run({ LETSENCRYPT_STAGING: '1' }).status, 0);
-    const misplaced = run();
-    assert.equal(misplaced.status, 1);
-    assert.match(misplaced.stdout, /directory named live/);
+    for (const unusable of [staging, { ...real, key: staging.key }, { ...real, key: 'test key' }]) {
+      put(join(certificates, 'example.test'), unusable);
+      const misplaced = run();
+      assert.equal(misplaced.status, 1);
+      assert.match(misplaced.stdout, /directory named live/);
+    }
     await t.test('certbot is run for the right directory, and .env waits for its result', { skip: process.getuid() !== 0 && 'the script asks for root' }, () => {
       const live = join(directory, 'acme/live'), bin = join(directory, 'bin');
       mkdirSync(bin);
       writeFileSync(join(bin, 'certbot'), `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$HARNESS_LOG"
-if [[ -n "\${ISSUED:-}" ]]; then mkdir -p "${live}/example.test"; cp "$ISSUED" "${live}/example.test/fullchain.pem"; echo key > "${live}/example.test/privkey.pem"; fi
+if [[ -n "\${ISSUED:-}" ]]; then mkdir -p "${live}/example.test"; cp "$ISSUED"/* "${live}/example.test/"; fi
 `, { mode: 0o755 });
-      const log = join(directory, 'certbot.log'), issued = join(directory, 'issued.pem');
-      writeFileSync(issued, certificate('Test CA'));
+      const log = join(directory, 'certbot.log'), issued = join(directory, 'issued');
+      put(issued, real);
       const acme = { LETSENCRYPT_DIR: live, HARNESS_LOG: log, PATH: bin + ':' + process.env.PATH };
       const before = readFileSync(envFile, 'utf8');
       assert.equal(run(acme).status, 1);
@@ -1270,7 +1291,7 @@ if [[ -n "\${ISSUED:-}" ]]; then mkdir -p "${live}/example.test"; cp "$ISSUED" "
       assert.equal(run({ ...acme, ISSUED: issued }).status, 0);
       assert.ok(readFileSync(envFile, 'utf8').includes('TLS_CERT_PATH=' + join(live, 'example.test/fullchain.pem')));
       assert.ok(readFileSync(log, 'utf8').includes('--config-dir ' + join(directory, 'acme') + ' '));
-      writeFileSync(join(live, 'example.test/fullchain.pem'), certificate("(STAGING) Let's Encrypt"));
+      put(join(live, 'example.test'), staging);
       assert.equal(run({ ...acme, ISSUED: issued }).status, 0);
       assert.match(readFileSync(log, 'utf8').trim().split('\n').at(-1), /--force-renewal$/);
     });

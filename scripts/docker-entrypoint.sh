@@ -6,10 +6,13 @@ readonly APP_UID=65532 APP_GID=65532 RUNTIME_TLS_DIR=/run/secnote
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
-# Unexpired, and not a Let's Encrypt test certificate unless that is what was asked for.
+# Unexpired, with its own key, and not a Let's Encrypt test certificate unless that is what was asked for.
 usable_certificate() {
-  openssl x509 -noout -checkend 0 -in "$1" >/dev/null 2>&1 || return 1
-  [[ "${LETSENCRYPT_STAGING:-0}" == 1 || "$(openssl x509 -noout -issuer -in "$1")" != *STAGING* ]]
+  local public
+  openssl x509 -noout -checkend 0 -in "$TLS_CERT_PATH" >/dev/null 2>&1 || return 1
+  public="$(openssl pkey -pubout -in "$TLS_KEY_PATH" 2>/dev/null)" || return 1
+  [[ "$(openssl x509 -noout -pubkey -in "$TLS_CERT_PATH")" == "$public" ]] || return 1
+  [[ "${LETSENCRYPT_STAGING:-0}" == 1 || "$(openssl x509 -noout -issuer -in "$TLS_CERT_PATH")" != *STAGING* ]]
 }
 
 mode="${1:-}"
@@ -31,25 +34,22 @@ else
   [[ -n "$DOMAIN" ]] || fail "provide TLS_CERT_PATH/TLS_KEY_PATH or DOMAIN/EMAIL"
   [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$DOMAIN" != *..* && ${#DOMAIN} -le 253 ]] || fail "invalid certificate hostname"
 
+  export TLS_CERT_PATH="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
+  export TLS_KEY_PATH="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
+  export PUBLIC_HOST="${PUBLIC_HOST:-${DOMAIN}}"
+
   if [[ "$mode" != "--reload-tls" ]]; then
     [[ "$current_uid" == 0 ]] || fail "automatic certificate setup requires root; use readable existing certificates for a nonroot container"
     [[ -n "$EMAIL" ]] || fail "EMAIL is required for automatic certificate setup"
     certbot_args=(certonly --standalone --non-interactive --agree-tos --keep-until-expiring --email "$EMAIL" -d "$DOMAIN")
     [[ "${LETSENCRYPT_STAGING:-0}" == 1 ]] && certbot_args+=(--staging)
-    current="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
     # certbot would keep an unexpired test certificate.
-    [[ -e "$current" ]] && ! usable_certificate "$current" && certbot_args+=(--force-renewal)
+    [[ -e "$TLS_CERT_PATH" ]] && ! usable_certificate && certbot_args+=(--force-renewal)
     # A failed renewal must not take down a server whose certificate still works.
-    if ! certbot "${certbot_args[@]}"; then
-      usable_certificate "$current" || fail "certbot failed and there is no usable certificate for ${DOMAIN}"
-      echo "WARNING: certbot failed; continuing with the current certificate" >&2
-    fi
+    certbot "${certbot_args[@]}" || echo "WARNING: certbot failed; trying the current certificate" >&2
   fi
 
-  export TLS_CERT_PATH="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
-  export TLS_KEY_PATH="/etc/letsencrypt/live/${DOMAIN}/privkey.pem"
-  export PUBLIC_HOST="${PUBLIC_HOST:-${DOMAIN}}"
-  [[ -r "$TLS_CERT_PATH" && -r "$TLS_KEY_PATH" ]] || fail "certificate setup did not provide readable TLS files"
+  usable_certificate || fail "there is no usable certificate with its key for ${DOMAIN}"
 fi
 
 # An explicit nonroot container already controls its readable certificate paths
