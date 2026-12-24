@@ -3290,7 +3290,12 @@ mod tests {
             },
             expires_at: u64::MAX,
         };
-        let verification = verify_pow(&state, &entry, vec![0; POW_NONCE_BYTES], [0; 32]);
+        let verification = verify_pow(
+            &state,
+            &entry,
+            (0..).take(POW_NONCE_BYTES).collect(),
+            [0; 32],
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(20), verification)
                 .await
