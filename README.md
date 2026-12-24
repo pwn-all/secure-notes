@@ -303,6 +303,7 @@ Because the signing key is ephemeral, the client must learn the server's current
 2. **TOFU storage** — the fetched key is saved in `localStorage` keyed by API origin. All subsequent requests to that origin are verified against the stored key before any response body is parsed.
 3. **Pre-pinning** — if you obtained the public key out-of-band (e.g. from the server's startup log), you can supply it as `<api-url>|<base64url-pubkey>` in the `?api=` query parameter or in the settings panel. The client then skips the TOFU round-trip and trusts only that key from the start.
 4. **Stable key across restarts** — by default the key is regenerated on every restart, which invalidates stored trust. Set the `SIGNING_KEY` environment variable (base64url, 32-byte Ed25519 seed) to keep the public key constant so pinned clients don't need to re-trust after a redeploy.
+5. **Changed key** — when answers no longer match the stored key, the page shows the old and the new key and asks. It never trusts the new one by itself.
 
 An attacker present during the first unpinned connection can substitute their own key. For that threat model, distribute a trusted frontend and obtain the signing public key through an independent channel. A TLS interceptor can also observe read tokens, alter or block requests, and deny service; response signing does not prevent these actions.
 
@@ -312,7 +313,7 @@ To generate a unique stable signing seed, run:
 python3 -c "import secrets,base64; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('='))"
 ```
 
-Store the seed in a private `.env` or secret store as `SIGNING_KEY`. Do not commit it. If a legitimate signing key changes, manually verify the replacement and enter `<api-url>|<new-public-key>` in settings; saving an unchanged URL preserves existing trust.
+Store the seed in a private `.env` or secret store as `SIGNING_KEY`. Do not commit it. If a legitimate signing key changes, verify the replacement and accept it in the dialog the page shows, or enter `<api-url>|<new-public-key>` in settings.
 
 ### `GET /api/v1/init?scope=create|view`
 

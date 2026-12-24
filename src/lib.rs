@@ -1713,7 +1713,7 @@ async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; worker-src 'self'; child-src 'none'; frame-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https:; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; worker-src 'self'; child-src 'none'; frame-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'",
         ),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(
             headers.get(header::CONTENT_SECURITY_POLICY),
             Some(&HeaderValue::from_static(
-                "default-src 'none'; script-src 'self'; worker-src 'self'; child-src 'none'; frame-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https:; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'"
+                "default-src 'none'; script-src 'self'; worker-src 'self'; child-src 'none'; frame-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'"
             ))
         );
     }

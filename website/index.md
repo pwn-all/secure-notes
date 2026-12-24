@@ -118,10 +118,11 @@ Errors are `{ "ok": false, "error": { "code": "<code>", "message": "<text>" } }`
 |---|---|---|
 | 400 | `invalid_pow`, `challenge_expired`, `invalid_challenge`, `challenge_scope_mismatch`, `challenge_client_mismatch` | fetch a new challenge from `/init` and solve again; a challenge is single use |
 | 400 | `invalid_format`, `invalid_alg`, `invalid_blob`, `invalid_ttl`, `invalid_nid`, `invalid_scope`, `invalid_request_id` | fix the request |
+| 400, 415, 422 | `invalid_request` | send the documented JSON fields with `Content-Type: application/json` |
 | 403 | `banned` | too many failed proofs from this address; wait `Retry-After` seconds |
 | 410 | `gone` | the note was read, burned or expired, or the key in the link is wrong |
 | 413 | `blob_too_large`, `body_too_large`, `plaintext_too_large` | send less (see `limits`) |
-| 429 | `rate_limited` | wait `Retry-After` seconds |
+| 429 | `rate_limited` | too many requests, or too many unfinished uploads at once; wait `Retry-After` seconds |
 | 503 | `server_busy` | retry later |
 
 Responses after the request body was read carry an Ed25519 signature in `x-secnote-sig-v2` over the request context and the raw response body; verify it against the `pubkey` you pinned when you need protection against a tampering network. The format is in the source README.
