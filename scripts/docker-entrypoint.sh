@@ -30,7 +30,8 @@ else
     [[ -n "$EMAIL" ]] || fail "EMAIL is required for automatic certificate setup"
     certbot_args=(certonly --standalone --non-interactive --agree-tos --keep-until-expiring --email "$EMAIL" -d "$DOMAIN")
     [[ "${LETSENCRYPT_STAGING:-0}" == 1 ]] && certbot_args+=(--staging)
-    certbot "${certbot_args[@]}"
+    # A failed renewal must not take down a server whose certificate is still there: the check below decides.
+    certbot "${certbot_args[@]}" || echo "WARNING: certbot failed; continuing only if a certificate already exists" >&2
   fi
 
   export TLS_CERT_PATH="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"

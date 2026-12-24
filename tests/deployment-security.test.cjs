@@ -47,6 +47,7 @@ exec "$@"
 `, { mode: 0o755 });
   writeFileSync(join(bin, 'certbot'), `#!/usr/bin/env bash
 printf 'certbot:%s\\n' "$*" >> "$HARNESS_LOG"
+exit "\${CERTBOT_FAILS:-0}"
 `, { mode: 0o755 });
   writeFileSync(join(directory, 'secure_notes'), `#!/usr/bin/env bash
 printf 'server:%s|%s|%s\\n' "$TLS_CERT_PATH" "$TLS_KEY_PATH" "\${PUBLIC_HOST:-}" >> "$HARNESS_LOG"
@@ -116,6 +117,20 @@ test('automatic TLS setup passes staging safely and drops privileges before exec
     assert.match(h.log(), /certbot:certonly .* --email admin@example.test -d example.test --staging/);
     assert.match(h.log(), /setpriv:/);
     assert.ok(h.log().includes('|example.test'));
+  } finally { h.dispose(); }
+});
+
+test('a failed renewal keeps serving the certificate on disk and stops only without one', () => {
+  const h = harness();
+  try {
+    const env = { TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test', CERTBOT_FAILS: '1' };
+    const kept = h.run(env);
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.match(kept.stderr, /WARNING: certbot failed/);
+    rmSync(join(h.sources, 'privkey.pem'));
+    const missing = h.run(env);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /did not provide readable TLS files/);
   } finally { h.dispose(); }
 });
 
