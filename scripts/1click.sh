@@ -113,7 +113,8 @@ set_env_var() {
 
 set_env_var "TLS_CERT_PATH" "${CERT_PATH}"
 set_env_var "TLS_KEY_PATH"  "${KEY_PATH}"
-set_env_var "PUBLIC_HOST" "${DOMAIN}"
+# Keep a public port the operator added to the same host.
+grep -Eiq "^PUBLIC_HOST=${DOMAIN//./\\.}:[0-9]+[[:space:]]*$" "${ENV_FILE}" || set_env_var "PUBLIC_HOST" "${DOMAIN}"
 
 # Without a stored key every restart makes a new one, which returning browsers refuse.
 if [[ -z "${SIGNING_KEY:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?SIGNING_KEY=[^[:space:]]' "${ENV_FILE}"; then

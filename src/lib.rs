@@ -88,6 +88,8 @@ const GENERATED_NID_B64_LEN: usize = 22;
 const JSON_BODY_OVERHEAD_BYTES: usize = 2048;
 /// One client may hold this share of `MAX_CONCURRENT_API_REQUESTS` with unfinished uploads.
 const UPLOADS_PER_CLIENT_DIVISOR: usize = 8;
+/// Once the note store is half full, one client may hold this share of it.
+const STORE_PER_CLIENT_DIVISOR: usize = 8;
 /// A read note leaves in copies of this size, so a slow reader never holds the whole buffer.
 const DELIVERY_CHUNK_BYTES: usize = 16 * 1024;
 /// Time to deliver a note: a fixed part plus this minimum rate (the official client needs more).
@@ -556,9 +558,67 @@ impl Drop for SecretString {
 struct NoteStore {
     entries: HashMap<String, NoteEntry>,
     blob_bytes: usize,
+    clients: HashMap<String, StoredShare>,
+}
+
+/// How much a client stored lately. Not linked to its notes: it fades at a steady rate, for a
+/// few short notes within seconds and for the most that is counted within a day.
+struct StoredShare {
+    bytes: usize,
+    counted_at: u64,
+}
+
+impl StoredShare {
+    fn fade_per_sec(store_limit: usize) -> usize {
+        (store_limit / 2 / NOTE_TTLS[NOTE_TTLS.len() - 1] as usize).max(1)
+    }
+
+    fn left(&self, store_limit: usize, now: u64) -> usize {
+        let faded = (now.saturating_sub(self.counted_at) as usize)
+            .saturating_mul(Self::fade_per_sec(store_limit));
+        self.bytes.saturating_sub(faded)
+    }
 }
 
 impl NoteStore {
+    /// Charges a note about to be stored to its client. From half full on, a client above its
+    /// share is refused, with the seconds to wait, so one address cannot fill the store.
+    fn charge_client(
+        &mut self,
+        client_key: &str,
+        blob_bytes: usize,
+        used_bytes: usize,
+        config: &AppConfig,
+        now: u64,
+    ) -> Result<(), u64> {
+        let limit = config.max_note_storage_bytes;
+        // A note takes at least its part of MAX_NOTES, so one figure covers both limits.
+        let per_note = limit / config.max_notes.max(1);
+        let used = used_bytes.max(self.entries.len() * per_note);
+        let cost = blob_bytes.max(per_note);
+        let held = self
+            .clients
+            .get(client_key)
+            .map_or(0, |share| share.left(limit, now))
+            .min(used);
+        let share = limit / STORE_PER_CLIENT_DIVISOR;
+        if used + cost > limit / 2 && held > 0 && held + cost > share {
+            let excess = held - share.saturating_sub(cost);
+            return Err((excess / StoredShare::fade_per_sec(limit)).max(1) as u64);
+        }
+        if self.clients.len() < config.max_tracking_entries || self.clients.contains_key(client_key)
+        {
+            self.clients.insert(
+                client_key.to_owned(),
+                StoredShare {
+                    bytes: (held + cost).min(limit / 2),
+                    counted_at: now,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn remove(&mut self, nid: &str) -> Option<NoteEntry> {
         let note = self.entries.remove(nid)?;
         self.blob_bytes -= note.blob.len();
@@ -676,6 +736,8 @@ impl AppState {
         {
             let mut notes = self.inner.notes.lock().await;
             notes.remove_expired(now);
+            let limit = self.active_config().max_note_storage_bytes;
+            notes.clients.retain(|_, share| share.left(limit, now) > 0);
         }
 
         {
@@ -697,7 +759,9 @@ impl AppState {
         let notes_count = notes_guard.entries.len();
         let notes_bytes = self.used_note_bytes(&notes_guard)
             + notes_count
-                * (size_of::<String>() + GENERATED_NID_B64_LEN + size_of::<NoteEntry>() + 32);
+                * (size_of::<String>() + GENERATED_NID_B64_LEN + size_of::<NoteEntry>() + 32)
+            + notes_guard.clients.len()
+                * (size_of::<String>() + 43 + size_of::<StoredShare>() + 24);
         drop(notes_guard);
 
         let challenges_guard = self.inner.challenges.lock().await;
@@ -737,8 +801,10 @@ struct UploadSlot {
 
 impl UploadSlot {
     fn acquire(state: &AppState, client_key: &str) -> Option<Self> {
-        let limit =
-            (state.config().max_concurrent_api_requests / UPLOADS_PER_CLIENT_DIVISOR).max(1);
+        let limit = match state.config().rate_limits.create_per_minute {
+            0 => usize::MAX, // the operator cannot tell clients apart
+            _ => (state.config().max_concurrent_api_requests / UPLOADS_PER_CLIENT_DIVISOR).max(1),
+        };
         let mut uploads = state.inner.uploads.lock().unwrap();
         let open = uploads.entry(client_key.to_owned()).or_default();
         if *open >= limit {
@@ -1584,6 +1650,19 @@ async fn create_note_handler(
             )
             .with_retry_after(30));
         }
+        if config.rate_limits.create_per_minute > 0 {
+            let used = state.used_note_bytes(&notes);
+            notes
+                .charge_client(client_key, payload.blob.len(), used, &current, now)
+                .map_err(|wait| {
+                    ApiError::new(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limited",
+                        "too much stored from this address",
+                    )
+                    .with_retry_after(wait)
+                })?;
+        }
         notes.blob_bytes += payload.blob.len();
         state
             .inner
@@ -2188,11 +2267,15 @@ fn has_leading_zero_bits(digest: &[u8], bits: u8) -> bool {
 fn client_ip(trusted: &[Network], peer: IpAddr, headers: &HeaderMap) -> IpAddr {
     let mut ip = peer.to_canonical();
     let hops = headers.get_all("x-forwarded-for").iter().rev();
-    for hop in hops.flat_map(|value| value.to_str().unwrap_or_default().rsplit(',')) {
+    for hop in hops.flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b',')) {
         if !trusted.iter().any(|network| network.contains(ip)) {
             break;
         }
-        let Ok(next) = hop.trim().parse::<IpAddr>() else {
+        // Bytes, not text: an unreadable claim further left must not hide the proxy's own entry.
+        let Some(next) = std::str::from_utf8(hop)
+            .ok()
+            .and_then(|hop| hop.trim().parse::<IpAddr>().ok())
+        else {
             break;
         };
         ip = next.to_canonical();
@@ -2335,7 +2418,10 @@ mod tests {
         let ip = |trusted: &[Network], peer: &str, forwarded: &[&str]| {
             let mut headers = HeaderMap::new();
             for value in forwarded {
-                headers.append("x-forwarded-for", value.parse().unwrap());
+                headers.append(
+                    "x-forwarded-for",
+                    HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+                );
             }
             client_ip(trusted, peer.parse().unwrap(), &headers).to_string()
         };
@@ -2346,6 +2432,10 @@ mod tests {
         let spoofed = ["203.0.113.5, 198.51.100.7", "10.1.2.3"];
         assert_eq!(ip(&networks, "::ffff:127.0.0.1", &spoofed), "198.51.100.7");
         assert_eq!(ip(&networks, "fd12::1", &["2001:db8::9"]), "2001:db8::9");
+        assert_eq!(
+            ip(&networks, "10.0.0.1", &["\u{e9}, 198.51.100.7"]),
+            "198.51.100.7"
+        );
         assert_eq!(ip(&networks, "10.0.0.1", &["10.0.0.2"]), "10.0.0.2");
         assert_eq!(ip(&networks, "10.0.0.1", &[]), "10.0.0.1");
         assert_eq!(
@@ -2906,12 +2996,55 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn one_client_cannot_fill_the_store() {
+        let mut config = test_config();
+        config.max_note_storage_bytes = 64 * 1024 * 1024;
+        config.max_notes = 50_000;
+        for blob_bytes in [100, 43_728, 20 * 1024 * 1024] {
+            let mut notes = NoteStore::default();
+            let store = |notes: &mut NoteStore, client: &str, nid: String, now: u64| {
+                notes.remove_expired(now);
+                notes.charge_client(client, blob_bytes, notes.blob_bytes, &config, now)?;
+                notes.blob_bytes += blob_bytes;
+                notes.entries.insert(
+                    nid,
+                    NoteEntry {
+                        blob: String::new(),
+                        view_token_hash: [0; 32],
+                        expires_at: now + NOTE_TTLS[1],
+                    },
+                );
+                Ok::<(), u64>(())
+            };
+            // Thirty attempts a minute for a day. (The blobs are empty here, so bytes never expire.)
+            let mut refused = 0;
+            for attempt in 0..30 * 60 * 24 {
+                let now = 1_000_000 + attempt * 2;
+                refused +=
+                    u64::from(store(&mut notes, "greedy", format!("g{attempt}"), now).is_err());
+            }
+            assert!(refused > 0, "{blob_bytes}");
+            let full = (notes.blob_bytes as f64 / config.max_note_storage_bytes as f64)
+                .max(notes.entries.len() as f64 / config.max_notes as f64);
+            assert!(full <= 0.7, "{blob_bytes}: one client filled {full}");
+            let now = 1_000_000 + 24 * 3600;
+            assert_eq!(store(&mut notes, "other", "o".to_owned(), now), Ok(()));
+            // Whoever stores little is forgotten at once.
+            assert!(
+                blob_bytes > 100
+                    || notes.clients["other"].left(config.max_note_storage_bytes, now + 5) == 0
+            );
+        }
+    }
+
     #[tokio::test]
     async fn creation_gets_harder_as_the_store_fills() {
         let blob = fake_aes_blob(b"fill level");
         let mut config = test_config();
         config.pow_bits_create_max = 5;
         config.max_note_storage_bytes = blob.len() * 10;
+        config.rate_limits.create_per_minute = 0;
         let state = AppState::new(config);
         let app = build_router(state.clone());
         let mut bits = Vec::new();

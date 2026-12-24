@@ -84,7 +84,7 @@ async fn serve(hardening: RamOnlyReport) -> Result<(), Box<dyn std::error::Error
     );
 
     let config = AppConfig::from_env()?;
-    let settings_path = env::var_os("RUNTIME_CONFIG_PATH").map(PathBuf::from);
+    let settings_path = setting("RUNTIME_CONFIG_PATH").map(PathBuf::from);
     let signing_key = load_or_generate_signing_key()?;
     let state = AppState::with_passport(config, Some(signing_key), passport);
     if let Some(path) = &settings_path {
@@ -118,25 +118,25 @@ async fn serve(hardening: RamOnlyReport) -> Result<(), Box<dyn std::error::Error
             "MAX_NOTE_STORAGE_BYTES is smaller than one maximum-size note; such notes will be refused"
         );
     }
-    let http_bind_addr = env::var("HTTP_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:80".to_owned());
-    let https_bind_addr = env::var("HTTPS_BIND_ADDR")
-        .or_else(|_| env::var("BIND_ADDR"))
-        .unwrap_or_else(|_| "0.0.0.0:443".to_owned());
-    let tls_cert_path = env::var("TLS_CERT_PATH")
-        .unwrap_or_else(|_| "/etc/letsencrypt/live/localhost/fullchain.pem".to_owned());
-    let tls_key_path = env::var("TLS_KEY_PATH")
-        .unwrap_or_else(|_| "/etc/letsencrypt/live/localhost/privkey.pem".to_owned());
+    let http_bind_addr = setting("HTTP_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:80".to_owned());
+    let https_bind_addr = setting("HTTPS_BIND_ADDR")
+        .or_else(|| setting("BIND_ADDR"))
+        .unwrap_or_else(|| "0.0.0.0:443".to_owned());
+    let tls_cert_path = setting("TLS_CERT_PATH")
+        .unwrap_or_else(|| "/etc/letsencrypt/live/localhost/fullchain.pem".to_owned());
+    let tls_key_path = setting("TLS_KEY_PATH")
+        .unwrap_or_else(|| "/etc/letsencrypt/live/localhost/privkey.pem".to_owned());
     let http_addr: SocketAddr = http_bind_addr.parse()?;
     let https_addr: SocketAddr = https_bind_addr.parse()?;
     let https_port = https_addr.port();
-    let public_host = match env::var("PUBLIC_HOST") {
-        Ok(value) => Some(public_authority(&value, https_port).ok_or_else(|| {
+    let public_host = match setting("PUBLIC_HOST") {
+        Some(value) => Some(public_authority(&value, https_port).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "PUBLIC_HOST is not a valid host",
             )
         })?),
-        Err(_) => None,
+        None => None,
     };
     let tls_config = RustlsConfig::from_pem_file(&tls_cert_path, &tls_key_path).await?;
     #[cfg(unix)]
@@ -374,8 +374,14 @@ fn is_valid_dns_label(label: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
+/// An empty variable counts as unset, as compose files pass `${NAME}` through.
+fn setting(name: &str) -> Option<String> {
+    let value = env::var_os(name)?.to_string_lossy().into_owned();
+    (!value.trim().is_empty()).then_some(value)
+}
+
 fn load_or_generate_signing_key() -> Result<SigningKey, Box<dyn std::error::Error>> {
-    if let Ok(raw) = env::var("SIGNING_KEY") {
+    if let Some(raw) = setting("SIGNING_KEY") {
         let key_bytes: [u8; 32] = URL_SAFE_NO_PAD
             .decode(raw.trim())
             .map_err(|_| "SIGNING_KEY is not valid base64url")?

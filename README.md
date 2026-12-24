@@ -220,7 +220,7 @@ Unset and empty variables use the default. The server refuses to start with a va
 | `MAX_FILE_BYTES` | `0` | Total size of encrypted file attachments per note, 0–67108864 (64 MiB); `0` disables uploads. When set, the accepted blob grows to `base64url(12 + 16 + MAX_PLAINTEXT_BYTES + 16384 + MAX_FILE_BYTES)` |
 | `UPLOAD_TIMEOUT_SECS` | `120` | Body read and handler deadline for API requests while `MAX_FILE_BYTES` > 0 (10–600); otherwise 10 seconds |
 | `PUBLISH_PASSPORT` | `1` | Include the instance passport (version, start time, binary SHA-256, hardening flags) in the signed `/info` response; `0` omits it |
-| `MAX_NOTE_STORAGE_BYTES` | `67108864` | Budget for encoded ciphertext in the store and in read responses still being sent (64 MiB); excludes map overhead, TLS, and request buffers |
+| `MAX_NOTE_STORAGE_BYTES` | `67108864` | Budget for encoded ciphertext in the store and in read responses still being sent (64 MiB); excludes map overhead, TLS, and request buffers. Once the store is half full, a client that holds more than an eighth of it receives 429 until its share fades (within a day) |
 | `MAX_NOTES` | `50000` | Maximum active notes |
 | `MAX_ACTIVE_CHALLENGES` | `10000` | Maximum active PoW challenges |
 | `MAX_TRACKING_ENTRIES` | `100000` | Maximum entries in each anti-abuse tracking map |
@@ -230,7 +230,7 @@ Unset and empty variables use the default. The server refuses to start with a va
 | `SIGNING_KEY` | (random at startup) | Base64url-encoded 32-byte Ed25519 signing key seed. Set this to keep the public key stable across restarts so pinned clients don't need to re-trust after a redeploy |
 | `CLEANUP_INTERVAL_SECS` | `30` | Expired entry cleanup interval |
 | `RATE_INIT_PER_MIN` | `30` | `/api/v1/init` rate limit per IP; `0` switches it off |
-| `RATE_CREATE_PER_MIN` | `30` | Note creation rate limit per IP; `0` switches it off |
+| `RATE_CREATE_PER_MIN` | `30` | Note creation rate limit per IP; `0` switches it off, together with the per-client limits on unfinished uploads and on the share of the store |
 | `RATE_VIEW_PER_MIN` | `60` | Note reading rate limit per IP; `0` switches it off |
 
 `POW_ALG` no longer exists as a switch: the server refuses to start if it is set to anything but `argon2id`, and if any `POW_BITS*` value exceeds 12 (an old SHA-256 difficulty such as 17 would mean hours of Argon2id work per note).
