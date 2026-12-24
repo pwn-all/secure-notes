@@ -115,7 +115,8 @@ async function main() {
           await page.goto(base);
         }
         await page.waitForSelector('#apiDot.ok', { timeout: 20000 });
-        assert.equal(await page.textContent('.hero-title'), 'Каким секретом хотите поделиться?', 'the language file loads from the page directory');
+        const translated = () => page.waitForFunction(() => document.querySelector('.hero-title').textContent === 'Каким секретом хотите поделиться?', null, { timeout: 10000 });
+        await translated(); // the language file loads from the page directory
         const scope = await page.evaluate(async () => (await navigator.serviceWorker.ready).scope);
         assert.equal(scope, base, 'the service worker scope is the page directory');
         const manifest = await page.evaluate(async () => {
@@ -151,7 +152,7 @@ async function main() {
         await page.reload();
         await page.waitForSelector('#composer', { timeout: 10000 });
         await page.waitForSelector('#apiDot.err', { timeout: 20000 });
-        assert.equal(await page.textContent('.hero-title'), 'Каким секретом хотите поделиться?', 'the language works offline');
+        await translated(); // also offline
         state.down = false;
 
         assert.deepEqual(state.stray, [], 'every request stays inside the page directory or goes to the API');

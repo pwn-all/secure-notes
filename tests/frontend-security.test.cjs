@@ -118,9 +118,9 @@ function makeDom() {
   return { document, element };
 }
 
-function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example/', config = {}, globals = {} } = {}) {
+function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example/', config = {}, globals = {}, saved = {} } = {}) {
   const { document, element } = makeDom();
-  const storage = new Map();
+  const storage = new Map(Object.entries(saved));
   const context = {
     window: { SECNOTE_CONFIG: config, addEventListener() {} },
     location: new URL(href),
@@ -162,7 +162,7 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
         solvePoW = async () => 'test-nonce';
       },
       mockFetchJson: fn => { fetchJson = fn; },
-      pingApi, getPowInit, onNavigation, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
+      pingApi, getPowInit, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
       parseCommand, validatePowScheme, applyServerLimits, addFiles, cleanFileName, decodeNotePlaintext, t,
       limits: () => ({ maxPlaintextBytes, maxBlobBytes, maxFileBytes }),
       attachmentCount: () => attachments.length,
@@ -472,7 +472,7 @@ test('a shared link with two different explicit pins is rejected', () => {
   assert.throws(() => api.parseSharedLink(url.toString()), /conflicting/);
 });
 
-test('sending prevents duplicate submits and discards a response after the API changes', async () => {
+test('a second submit while sending is ignored, and a stored note keeps its link after the API changes', async () => {
   const { api, element } = frontend();
   api.setApiPubKey(fixture.pubkey);
   api.prepareCreate();
@@ -493,8 +493,8 @@ test('sending prevents duplicate submits and discards a response after the API c
   await element('saveSettings').handlers.click();
   complete({ response: { ok: true }, body: { ok: true, nid: Buffer.alloc(16, 1).toString('base64url') } });
   await sending;
-  assert.doesNotMatch(api.chatText(), /AQEBAQEBAQEBAQEBAQEBAQ|https:\/\//, 'no link is shown for a stale API');
-  assert.equal(element('noteInput').value, 'sensitive message', 'the unsent secret goes back into the composer');
+  assert.match(api.chatText(), new RegExp('https://notes\\.example/\\?p=AQEBAQEBAQEBAQEBAQEBAQ&pin=' + fixture.pubkey), 'the link names the server that has the note');
+  assert.equal(element('noteInput').value, '', 'a message that was sent does not come back as a draft');
 });
 
 test('a successful send blurs the secret, shows the typing statuses, then a blurred link reply', async () => {
@@ -690,8 +690,196 @@ test('a read waits longer than the server may take to hand the note over', async
   await element('revealBtn').click();
   assert.match(api.chatText(), /slow line/);
   const grace = Number(/DELIVERY_GRACE_SECS: u64 = (\d+);/.exec(readFileSync('src/lib.rs', 'utf8'))[1]);
-  const handling = Number(/DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = (\d+);/.exec(readFileSync('src/lib.rs', 'utf8'))[1]);
+  const handling = Number(/UPLOAD_TIMEOUT_SECS_MAX: u64 = (\d+);/.exec(readFileSync('src/lib.rs', 'utf8'))[1]);
   assert.ok(patience > 1000 * (grace + handling + 49152 / 16384), patience + ' ms');
+});
+
+// A page with one note waiting at its prompt; `view` and `init` hold back or change those answers.
+async function waitingNote({ text = 'only copy', url = noteUrl, fetch: wrap = server => server, ...options } = {}) {
+  const page = frontend();
+  followHistory(page.context);
+  const note = await page.api.encrypt(text);
+  const { server, calls } = fakeServer({ blob: note.blob, ...options });
+  page.api.mockFetchJson(wrap(server));
+  page.api.mockSolver();
+  for (const origin of ['https://notes.example', 'https://other.example']) page.api.saveTrustedApi(origin, fixture.pubkey);
+  page.context.location = url(note.keyB64);
+  await page.api.route();
+  await settle();
+  return { ...page, note, calls, views: () => calls.filter(call => call.path.endsWith('/view')) };
+}
+const otherUrl = (keyB64, n) => { const url = noteUrl(keyB64, n); url.searchParams.set('api', 'https://other.example'); return url; };
+
+test('an old "try again" does not interrupt the read that is running', async () => {
+  const first = deferred(), second = deferred();
+  let reads = 0;
+  const { api, element, context, note, views } = await waitingNote({
+    fetch: server => async (url, options) => {
+      if (!url.endsWith('/view')) return server(url, options);
+      if (++reads === 1) { await first.promise; throw Object.assign(new Error('network error'), { network: true }); }
+      const answer = await server(url, options);
+      await second.promise;
+      return answer;
+    },
+  });
+  const failing = element('revealBtn').click();
+  await settle();
+  await connect(element, 'https://other.example');
+  first.open();
+  await failing;
+  const again = button(element, /Try again/);
+  context.location = noteUrl(note.keyB64, 8);
+  await api.route();
+  await settle();
+  const reading = element('revealBtn').click();
+  await settle();
+  await again.click();
+  second.open();
+  await reading;
+  await settle();
+  assert.match(api.chatText(), /only copy/);
+  assert.equal(views().length, 1);
+});
+
+test('the size limit of a note comes from its own challenge, not from one requested for an earlier link', async () => {
+  const early = deferred();
+  let inits = 0, allowed;
+  const { api, element, context, note } = await waitingNote({
+    fetch: server => async (url, options) => {
+      if (url.endsWith('/view')) allowed = options.maxResponseBytes;
+      if (!url.includes('scope=view')) return server(url, options);
+      const answer = await server(url, options);
+      if (++inits === 1) await early.promise;
+      else answer.body.limits.max_blob_bytes = 200000;
+      return answer;
+    },
+  });
+  context.location = noteUrl(note.keyB64, 8);
+  await api.route();
+  await settle();
+  early.open();
+  await settle();
+  await element('revealBtn').click();
+  assert.match(api.chatText(), /only copy/);
+  assert.ok(allowed > 200000, allowed + ' bytes');
+});
+
+test('a browser that refuses to change its history loses no note and no pasted link', async () => {
+  const { api, element, context } = await waitingNote({ url: otherUrl });
+  context.history.pushState = context.history.replaceState = () => { throw new Error('too many calls'); };
+  await element('revealBtn').click();
+  assert.match(api.chatText(), /only copy/);
+  assert.match(api.chatText(), /Switch back/, 'nothing after the refusal is skipped');
+  assert.doesNotMatch(api.chatText(), /too many calls/);
+  element('noteInput').value = noteUrl('A'.repeat(43), 8).href;
+  await element('composer').handlers.submit({ preventDefault() {} });
+  assert.equal(element('noteInput').value, noteUrl('A'.repeat(43), 8).href);
+});
+
+test('burning a note that was read leaves the key of the next one alone', async () => {
+  const { api, element, context, note, views } = await waitingNote();
+  await element('revealBtn').click();
+  context.location = noteUrl(note.keyB64, 8);
+  await api.route();
+  await settle();
+  await button(element, /Burn/).click();
+  await element('revealBtn').click();
+  assert.equal(views().length, 2);
+  assert.match(api.chatText(), /only copy/);
+});
+
+test('switching back to the own server closes a waiting note and keeps the address of one being read', async () => {
+  for (const reading of [false, true]) {
+    const answer = deferred();
+    let reads = 0;
+    const { api, element, context, note, views } = await waitingNote({
+      url: otherUrl,
+      fetch: server => async (url, options) => {
+        if (url.endsWith('/view') && ++reads === 2) await answer.promise;
+        return server(url, options);
+      },
+    });
+    await element('revealBtn').click();
+    const back = button(element, /Switch back/);
+    context.location = otherUrl(note.keyB64, 8);
+    await api.route();
+    await settle();
+    const read = reading && element('revealBtn').click();
+    await settle();
+    await back.click();
+    await settle();
+    assert.equal(element('serverHost').textContent, 'notes.example');
+    assert.equal(api.isGateVisible(), reading, 'a prompt that cannot work any more is closed');
+    assert.equal(context.location.searchParams.has('p'), reading, 'a read that fails can still be repeated');
+    answer.open();
+    await read;
+    assert.equal(context.location.href, 'https://notes.example/');
+    assert.equal(button(element, /Switch back/), undefined, 'nothing is left to switch back to');
+    assert.deepEqual([...new Set(views().map(call => call.origin))], ['https://other.example']);
+  }
+});
+
+test('a chosen server is still chosen after a reload', async () => {
+  const { api, element, context } = await waitingNote({ url: otherUrl });
+  await element('revealBtn').click();
+  assert.equal(context.location.searchParams.get('api'), 'https://other.example');
+  await connect(element, 'https://notes.example');
+  assert.equal(context.location.href, 'https://notes.example/');
+  await api.route();
+  assert.equal(element('serverHost').textContent, 'notes.example');
+});
+
+test('an outage does not make the page forget the saved server', async () => {
+  const offline = Object.assign(new Error('network error'), { network: true });
+  const proxy = Object.assign(new Error('response signature missing'), { status: 502 });
+  const changedKey = Object.assign(new Error('response signature invalid'), { code: 'bad_signature' });
+  // [answer to the check of the accepted key, is the user asked about the server again]
+  for (const [answer, asked] of [[offline, false], [proxy, false], [changedKey, true]]) {
+    const { api, element, storage } = frontend({ saved: { sn_api: 'https://other.example' } });
+    api.saveTrustedApi('https://other.example', fixture.pubkey);
+    let questions = 0;
+    api.disableWarmup();
+    api.mockTrust({ fetchApiPubkey: async (url, key) => (key ? answer : offline), warning: async () => { questions++; return true; } });
+    await api.route();
+    assert.equal(questions > 0, asked, answer.message);
+    assert.equal(storage.get('sn_api'), 'https://other.example');
+    assert.equal(element('serverHost').textContent, 'other.example', 'new notes go nowhere else');
+  }
+  const { api, storage } = frontend({ saved: { sn_api: 'https://other.example' } });
+  api.disableWarmup();
+  api.mockTrust({ fetchApiPubkey: async () => offline, warning: async () => false });
+  await api.route();
+  assert.equal(storage.get('sn_api'), '', 'turning the server down returns to the server of this page');
+});
+
+test('/clear drops a waiting note with its key and address, and waits for one that is being read', async () => {
+  const send = element => element('composer').handlers.submit({ preventDefault() {} });
+  const { api, element, context } = await waitingNote();
+  element('noteInput').value = '/clear';
+  await send(element);
+  assert.equal(api.isGateVisible(), false);
+  assert.deepEqual({ ...api.currentNote() }, { nid: '', key: '' });
+  assert.equal(context.location.href, 'https://notes.example/');
+  assert.equal(api.chatText(), '');
+
+  const answer = deferred();
+  const busy = await waitingNote({ hold: { '/view': answer.promise } });
+  const reading = busy.element('revealBtn').click();
+  await settle();
+  busy.element('noteInput').value = '/clear';
+  await send(busy.element);
+  assert.equal(busy.element('noteInput').value, '/clear', 'the command is not swallowed');
+  answer.open();
+  await reading;
+  assert.match(busy.api.chatText(), /only copy/);
+});
+
+test('a pasted link can be sent with the button even when texts must be shorter', () => {
+  const { api, element } = frontend();
+  api.applyServerLimits({ max_plaintext_bytes: 32, max_blob_bytes: 49152 });
+  const type = value => { element('noteInput').value = value; element('noteInput').handlers.input?.(); return element('sendBtn').disabled; };
+  assert.equal(type(noteUrl('A'.repeat(43)).href), false);
+  assert.equal(type('x'.repeat(33)), true);
 });
 
 test('going to another link or back while a note is being opened shows that note first', async () => {
@@ -712,7 +900,7 @@ test('going to another link or back while a note is being opened shows that note
     const other = noteUrl('A'.repeat(43), 8);
     if (leave === 'back') {
       context.location = new URL('https://notes.example/');
-      api.onNavigation();
+      api.route();
     } else {
       element('noteInput').value = (leave === '/open' ? '/open ' : '') + other;
       await element('composer').handlers.submit({ preventDefault() {} });
@@ -828,15 +1016,15 @@ test('a cancelled or failed message is kept when another draft is in the compose
   const { api, element } = frontend();
   api.setApiPubKey(fixture.pubkey);
   api.mockSolver();
-  const upload = deferred();
-  const { server } = fakeServer({ hold: { '/api/v1/notes': upload.promise } });
+  const challenge = deferred();
+  const { server } = fakeServer({ hold: { 'scope=create': challenge.promise } });
   api.mockFetchJson(server);
   element('noteInput').value = 'first draft';
   const sending = element('composer').handlers.submit({ preventDefault() {} });
   await settle();
   element('noteInput').value = 'second draft';
   await connect(element, 'https://external.example|' + fixture.pubkey);
-  upload.open();
+  challenge.open();
   await sending;
   assert.equal(element('noteInput').value, 'second draft');
   assert.match(api.chatText(), /first draft/, 'the unsent message stays in the chat');
@@ -1049,6 +1237,7 @@ test('a text keeps its byte order mark and may start with the envelope marker', 
     const { blob, keyB64 } = await api.encrypt(text);
     assert.deepEqual(JSON.parse(JSON.stringify(await api.decrypt(blob, keyB64))), { text, files: [] });
   }
+  assert.ok(Buffer.from((await api.encrypt('\0SNF\x01')).blob, 'base64url').length > 28 + 5, 'also the bare marker is wrapped, as other clients expect');
   // The envelope counts against the limit that the server applies to a note without files.
   const plaintext = text => api.encrypt(text).then(({ blob }) => Buffer.from(blob, 'base64url').length - 28);
   assert.equal(await plaintext('\0SNF\x01' + 'a'.repeat(32768 - 5 - 40)), 32768);
@@ -1173,16 +1362,14 @@ test('QR codes of long links match output that was decoded with an independent r
   }
 });
 
-test('closing a read note removes plaintext from the DOM and drops the key reference', () => {
+test('closing a read note removes plaintext from the DOM', () => {
   const { api } = frontend();
-  api.setCurrentKey('secret');
   const opened = api.renderNote({ text: 'sensitive text', files: [{ name: 'a.txt', type: 'text/plain', size: 3, data: new Uint8Array([1, 2, 3]) }] });
   assert.match(api.chatText(), /sensitive text/);
   const data = opened.note.files[0].data;
   api.burnNote(opened);
   assert.doesNotMatch(api.chatText(), /sensitive text|a\.txt/);
   assert.deepEqual([...data], [0, 0, 0], 'decrypted file bytes are zeroed');
-  assert.equal(api.currentKey(), '');
 });
 
 test('canceling a trust dialog removes its handlers and prevents a late click from trusting the key', async () => {
@@ -1530,7 +1717,7 @@ test('certificate setup creates a private env file and safely preserves existing
       assert.equal(readFileSync(envFile, 'utf8').match(/^PUBLIC_HOST=.*$/mg).join(), 'PUBLIC_HOST=' + after);
     }
     // The file is read as the server reads it: quotes, comments and "export" are not part of a value.
-    for (const empty of ['SIGNING_KEY=', 'SIGNING_KEY=""', "SIGNING_KEY=''", 'export SIGNING_KEY = # later']) {
+    for (const empty of ['SIGNING_KEY=', 'SIGNING_KEY=""', 'SIGNING_KEY=" "', "SIGNING_KEY=''", 'export SIGNING_KEY = # later']) {
       writeFileSync(envFile, empty + '\nexport TLS_KEY_PATH="old"\n');
       setup();
       const lines = readFileSync(envFile, 'utf8').trim().split('\n');
@@ -1545,6 +1732,15 @@ test('certificate setup creates a private env file and safely preserves existing
       setup();
       assert.equal(readFileSync(envFile, 'utf8').match(/^.*SIGNING_KEY.*$/mg).join(), kept);
     }
+    // A key that could not be made is not reported as stored.
+    const broken = join(directory, 'broken');
+    mkdirSync(broken);
+    writeFileSync(join(broken, 'base64'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    writeFileSync(envFile, 'SIGNING_KEY=\n');
+    const keyless = run({ PATH: broken + ':' + process.env.PATH });
+    assert.equal(keyless.status, 1);
+    assert.match(keyless.stdout, /Could not generate a signing key/);
+    assert.doesNotMatch(keyless.stdout, /was stored/);
     const symlink = join(directory, 'linked.env');
     symlinkSync(envFile, symlink);
     const rejected = run({ ENV_FILE: symlink });
@@ -1555,7 +1751,7 @@ test('certificate setup creates a private env file and safely preserves existing
     // certbot delivered a usable pair to the directory the script will point at.
     put(join(certificates, 'example.test'), staging);
     assert.equal(run({ LETSENCRYPT_STAGING: '1' }).status, 0);
-    for (const unusable of [staging, { ...real, key: staging.key }, { ...real, key: 'test key' }]) {
+    for (const unusable of [staging, certificate('Test CA', { host: 'other.test' }), { ...real, key: staging.key }, { ...real, key: 'test key' }]) {
       put(join(certificates, 'example.test'), unusable);
       const misplaced = run();
       assert.equal(misplaced.status, 1);

@@ -90,6 +90,7 @@ let confirmedApiUrl = null;
 let createInFlight = false;
 let viewInFlight = false;
 let navigationWaiting = false;
+let switchOffer = null;
 let apiConfigController = null;
 let attachments = [];
 let attachSeq = 0;
@@ -589,6 +590,7 @@ function clearViewPow() {
   clearTimeout(viewRefreshTimer);
   viewRefreshTimer = null;
   powCache.view = null;
+  powInitPromises.view = null;
   presolvedViewNonce = null;
   presolveViewState = null;
 }
@@ -599,7 +601,6 @@ function clearPowCache() {
   powAbort = new AbortController();
   powCache.create = null;
   powInitPromises.create = null;
-  powInitPromises.view = null;
   clearViewPow();
 }
 
@@ -1023,12 +1024,12 @@ async function getPowInit(scope) {
   const pending = powInitPromises[scope];
   if (pending) return await pending.promise;
 
-  const base = apiBase();
-  const version = powContextVersion;
   const startedAt = Date.now();
-  const request = (async () => {
+  const handle = {};
+  powInitPromises[scope] = handle; // clearPowCache() and clearViewPow() take it away: the answer is outdated then
+  handle.promise = (async () => {
     const { response, body } = await fetchJson(
-      apiEndpoint('/api/v1/init?scope=' + encodeURIComponent(scope), base),
+      apiEndpoint('/api/v1/init?scope=' + encodeURIComponent(scope)),
       { headers: { Accept: 'application/json' } },
       7000
     );
@@ -1036,9 +1037,7 @@ async function getPowInit(scope) {
     if (!response.ok || !body?.ok || !body?.pow?.challenge) {
       throw responseError(response, body, 'failed to initialize request');
     }
-    if (powContextVersion !== version || apiBase() !== base) {
-      throw new Error('PoW initialization was invalidated');
-    }
+    if (powInitPromises[scope] !== handle) throw new Error('PoW initialization was invalidated');
 
     const { alg, bits, rounds, params } = validatePowScheme(body.pow);
     const challenge = body.pow.challenge;
@@ -1055,18 +1054,13 @@ async function getPowInit(scope) {
       ? applyServerLimits(body.limits)
       : validateBlobLimit(body.limits?.max_blob_bytes);
     const entry = { challenge, alg, bits, rounds, params, expiresAt, blobLimit };
-    if (powContextVersion !== version || apiBase() !== base) {
-      throw new Error('PoW initialization was invalidated');
-    }
     powCache[scope] = entry;
     if (scope === 'create') lastCreatePow = entry;
     return entry;
   })();
 
-  const handle = { promise: request };
-  powInitPromises[scope] = handle;
   try {
-    return await request;
+    return await handle.promise;
   } finally {
     if (powInitPromises[scope] === handle) powInitPromises[scope] = null;
   }
@@ -1195,9 +1189,7 @@ function cleanMime(type) {
 }
 
 function hasEnvelopeMagic(bytes) {
-  if (bytes.length < FILE_ENVELOPE_PREFIX_BYTES) return false;
-  for (let i = 0; i < FILE_ENVELOPE_MAGIC.length; i++) if (bytes[i] !== FILE_ENVELOPE_MAGIC[i]) return false;
-  return true;
+  return FILE_ENVELOPE_MAGIC.every((byte, i) => bytes[i] === byte);
 }
 
 async function readFileBytes(file) {
@@ -1250,7 +1242,7 @@ async function buildPlaintext(text, files) {
 
 // The server copy is gone by now, so an envelope that does not add up is handed over as one file.
 function decodeNotePlaintext(bytes) {
-  if (!hasEnvelopeMagic(bytes)) return { text: noteText.decode(bytes), files: [] };
+  if (!hasEnvelopeMagic(bytes) || bytes.length < FILE_ENVELOPE_PREFIX_BYTES) return { text: noteText.decode(bytes), files: [] };
   return unpackEnvelope(bytes) || { text: '', files: [{ name: 'note.bin', type: cleanMime(), size: bytes.length, data: bytes }] };
 }
 
@@ -1428,34 +1420,34 @@ function pageBaseUrl() {
   return new URL('./', location.href);
 }
 
-function buildHostedShareUrl(nid, keyB64) {
-  const remoteBase = apiBase();
+function buildHostedShareUrl(nid, keyB64, api = apiUrl, pubkeyB64 = apiPubKeyB64) {
+  const remoteBase = apiBase(api);
   if (/^https:\/\//.test(remoteBase) && !isLoopbackHostname(new URL(remoteBase).hostname) && remoteBase !== pageDefaultApi()) {
     // Another server: the link opens its own frontend, at the root of its origin.
     const url = new URL('/', remoteBase);
     url.searchParams.set('p', nid);
-    setPinQueryParam(url, apiPubKeyB64);
+    setPinQueryParam(url, pubkeyB64);
     url.hash = keyB64;
     return url.toString();
   }
 
   if (!/^https?:$/.test(location.protocol)) {
-    return buildLocalShareUrl(nid, keyB64);
+    return buildLocalShareUrl(nid, keyB64, api, pubkeyB64);
   }
 
   const url = pageBaseUrl();
   url.searchParams.set('p', nid);
-  setApiQueryParam(url, apiUrl, apiPubKeyB64);
-  if (apiBase(url) === remoteBase) setPinQueryParam(url, apiPubKeyB64);
+  setApiQueryParam(url, api, pubkeyB64);
+  if (apiBase(url) === remoteBase) setPinQueryParam(url, pubkeyB64);
   url.hash = keyB64;
   return url.toString();
 }
 
-function buildLocalShareUrl(nid, keyB64) {
+function buildLocalShareUrl(nid, keyB64, api = apiUrl, pubkeyB64 = apiPubKeyB64) {
   const url = new URL(location.href);
   url.search = '';
   url.searchParams.set('p', nid);
-  setApiQueryParam(url, apiUrl, apiPubKeyB64);
+  setApiQueryParam(url, api, pubkeyB64);
   url.hash = keyB64;
   return url.toString();
 }
@@ -1869,7 +1861,6 @@ function burnNote(opened) {
   gone.appendChild(i18nEl('span', '', 'NOTE_BURNED'));
   opened.msg.bubble.replaceChildren(gone);
   openedNotes.delete(opened);
-  curKey = '';
 }
 
 function renderBurned() {
@@ -2062,6 +2053,7 @@ function clearChat() {
   $('chatLog').replaceChildren();
   messageCount = 0;
   gate = null;
+  switchOffer = null;
   updateHero();
 }
 
@@ -2084,8 +2076,12 @@ function parseCommand(text) {
 
 async function runCommand(cmd) {
   if (cmd.name === '/clear') {
-    if (viewInFlight) return; // the note being opened exists only in the pending answer
+    cancelGate();
     clearChat();
+    curNid = '';
+    curKey = '';
+    replaceUrl(buildComposeUrl());
+    offerApiSwitchBack();
     return;
   }
   const userMsg = addMessage('user');
@@ -2116,7 +2112,7 @@ function canSendCurrentCompose() {
   const text = $('noteInput').value;
   const files = composerFiles();
   if (!text.trim() && !files.length) return false;
-  if (parseCommand(text)) return true;
+  if (parseCommand(text) || (!files.length && sharedLinkFromText(text))) return true;
   if (plaintextByteLength(text) > maxPlaintextBytes) return false;
   return true;
 }
@@ -2287,9 +2283,9 @@ function uploadTimeoutMs(bytes) {
 }
 
 // The note is deleted before its answer leaves, so a reader that gives up early loses it. The server allows
-// a minute and one second per 16 KiB for sending, after up to UPLOAD_TIMEOUT_SECS (120 s) of handling.
+// a minute and one second per 16 KiB for sending, after up to UPLOAD_TIMEOUT_SECS (600 s at most) of handling.
 function readTimeoutMs(bytes) {
-  return 200000 + Math.ceil(bytes / 16384) * 1000;
+  return 680000 + Math.ceil(bytes / 16384) * 1000;
 }
 
 function cancelledError() {
@@ -2301,6 +2297,7 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
   const base = apiBase();
   if (!apiPubKeyB64) await startComposeWarmup(); // first contact: signed calls need the key from /info
   const version = powContextVersion;
+  const pubkeyB64 = apiPubKeyB64;
   const isCurrent = () => powContextVersion === version && apiBase() === base;
 
   let init = await takeCreatePow();
@@ -2338,13 +2335,17 @@ async function createNote({ text, files = [], ttl, onProgress, onSolved }) {
   request.catch(() => {}); // it may fail while onSolved() still runs; the next lines report it
   if (onSolved) await onSolved();
   const { response, body: result } = await request;
-  if (!isCurrent()) throw cancelledError();
   if (!response.ok || !result?.ok || !result?.nid) {
+    if (!isCurrent()) throw cancelledError();
     throw responseError(response, result, 'failed to create note');
   }
   if (!NID_RE.test(result.nid)) throw new Error('invalid note id from server');
-  // Built here, while this server and key are certainly the ones that took the note.
-  return { nid: result.nid, url: buildHostedShareUrl(result.nid, keyB64), localUrl: buildLocalShareUrl(result.nid, keyB64) };
+  // The note is stored: its links name the server that took it, whatever the settings say by now.
+  return {
+    nid: result.nid,
+    url: buildHostedShareUrl(result.nid, keyB64, base, pubkeyB64),
+    localUrl: buildLocalShareUrl(result.nid, keyB64, base, pubkeyB64),
+  };
 }
 
 async function sendNote({ text, files }) {
@@ -2437,9 +2438,8 @@ async function submitComposer(event) {
   const cmd = parseCommand(text);
   const link = cmd?.name === '/open' ? cmd.arg : files.length ? null : sharedLinkFromText(text);
   if (link) {
-    let url;
     try {
-      url = openedLinkUrl(link);
+      history.pushState(null, '', openedLinkUrl(link));
     } catch (err) {
       addBotNotice('ERR_GENERIC', { message: String(err.message || 'error') }, 'error');
       return; // the link stays in the composer
@@ -2448,10 +2448,10 @@ async function submitComposer(event) {
     autosizeComposer();
     updateCharMeter();
     updateSendAvailability();
-    history.pushState(null, '', url);
-    await onNavigation();
+    await route();
     return;
   }
+  if (cmd?.name === '/clear' && viewInFlight) return; // the note exists only in the pending answer: the command waits here
   if (cmd) {
     // Commands never consume attachments: only the command text leaves the composer.
     $('noteInput').value = '';
@@ -2608,13 +2608,18 @@ function closeGate() {
   gate.statusWrap.remove();
 }
 
+// A browser may refuse, for example after many changes in a short time; what the user is doing goes on.
+function replaceUrl(url) {
+  try { history.replaceState(null, '', url); } catch {}
+}
+
 function cancelGate() {
   if (!isGateVisible() || viewInFlight) return;
   closeGate();
   clearViewPow();
   curNid = '';
   curKey = '';
-  history.replaceState(null, '', buildComposeUrl());
+  replaceUrl(buildComposeUrl());
   addBotNotice('GATE_CANCELLED');
   offerApiSwitchBack();
 }
@@ -2626,6 +2631,8 @@ function hostLabel(url) {
 // A link from another server switches this page to that server for the session. Once its note
 // is handled, say so and offer the user's own server back, so new secrets don't leave silently.
 function offerApiSwitchBack() {
+  switchOffer?.remove();
+  switchOffer = null;
   const saved = initialApiConfig();
   if (apiBase() === apiBase(saved.url)) return;
   const msg = addMessage('bot');
@@ -2638,13 +2645,22 @@ function offerApiSwitchBack() {
   setText(back.querySelector('span'), 'SERVER_SWITCH_BACK', { host: hostLabel(saved.url) });
   actions.appendChild(back);
   msg.bubble.appendChild(actions);
+  switchOffer = msg;
 }
 
 function restoreSavedApi() {
   const saved = initialApiConfig();
   useApi(saved.url, saved.pubkeyB64);
-  history.replaceState(null, '', buildComposeUrl());
   startComposeWarmup();
+  leaveOtherServer();
+}
+
+// After the user chose a server: a waiting note is on the other one, and its token must not go here.
+// The address names the server as well and a reload follows it; the link of an unopened note stays.
+function leaveOtherServer() {
+  cancelGate();
+  if (!new URLSearchParams(location.search).has('p')) replaceUrl(buildComposeUrl());
+  offerApiSwitchBack();
 }
 
 function updateRevealAvailability() {
@@ -2654,12 +2670,12 @@ function updateRevealAvailability() {
 
 // The note is gone from the server: its link must not stay in the address bar.
 function clearNoteUrl(nid) {
-  if (new URLSearchParams(location.search).get('p') === nid) history.replaceState(null, '', buildComposeUrl());
+  if (new URLSearchParams(location.search).get('p') === nid) replaceUrl(buildComposeUrl());
 }
 
 // The view proof is bound only to the note id, so it is solved while the recipient decides.
 async function startPresolveView() {
-  if (!isGateVisible()) return;
+  if (!isGateVisible() || viewInFlight) return;
   clearTimeout(viewRefreshTimer);
   presolvedViewNonce = null;
   updateRevealAvailability();
@@ -2773,16 +2789,17 @@ async function revealNote() {
     }
     if (!isCurrent()) { wipeNote(note); return; }
     curKey = '';
-    clearNoteUrl(nid);
     closeGate();
     renderNote(note);
+    clearNoteUrl(nid);
     offerApiSwitchBack();
   } catch (err) {
     if (!isCurrent()) return;
     clearViewPow();
     if (apiBase() !== base) { // the server in use now must not get this note's token
       closeGate();
-      showErrorIn(addMessage('bot'), err, route);
+      const msg = addMessage('bot');
+      showErrorIn(msg, err, () => { msg.remove(); route(); });
       return;
     }
     if (err?.code === 'no_pubkey') { showNoPubkeyModal(); }
@@ -2791,7 +2808,7 @@ async function revealNote() {
     viewInFlight = false;
     if (g === gate && !g.done) g.cancelBtn.disabled = false;
     updateRevealAvailability();
-    if (navigationWaiting) onNavigation();
+    if (navigationWaiting) route();
   }
 }
 
@@ -2915,8 +2932,8 @@ $('saveSettings').addEventListener('click', async () => {
   useApi(nextApi, pubkey);
   keyChangeAsked = false;
   startComposeWarmup();
-  if (serverChanged) cancelGate(); // the waiting note is on the other server: its token must not go here
-  else if (version !== powContextVersion && !viewInFlight) startPresolveView();
+  if (serverChanged) leaveOtherServer();
+  else if (version !== powContextVersion) startPresolveView();
 });
 
 /* ── Runtime placeholder replacement (privacy policy, JSON-LD) ── */
@@ -3030,7 +3047,8 @@ function showExternalApiWarningModal(url, signal = null) {
   });
 }
 
-// Both trust functions return the key the user accepted, or false. The caller switches with useApi().
+// Both trust functions return the key the user accepted, or false; null when the server named none to decide on.
+// The caller switches with useApi().
 async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   if (signal?.aborted) return false;
   const normalizedUrl = normalizeApiUrl(url);
@@ -3040,10 +3058,11 @@ async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   // Auto-trust: already in trust store — verify pubkey against live /info.
   // User already accepted this API, so the request is justified without re-confirming.
   if (storedPubkey && (!pinnedPubkey || storedPubkey === pinnedPubkey)) {
-    const verifiedPubkey = await fetchApiPubkey(normalizedUrl, storedPubkey, signal);
+    const verified = await fetchApiPubkey(normalizedUrl, storedPubkey, signal);
     if (signal?.aborted) return false;
-    if (verifiedPubkey === storedPubkey) return storedPubkey;
-    // Pubkey changed or /info unreachable — fall through to show modals.
+    // A server that is down or busy keeps the accepted key: every later answer is checked against it.
+    if (verified === storedPubkey || verified?.network || [408, 429].includes(verified?.status) || verified?.status >= 500) return storedPubkey;
+    // Pubkey changed — fall through to show modals.
   }
 
   // Step 1: external API warning — shown BEFORE any /info request for new APIs.
@@ -3060,7 +3079,7 @@ async function showApiConfirmModal(url, pinnedPubkeyB64 = null, signal = null) {
   if (signal?.aborted) return false;
   if (!normalizePubkeyB64(fetchedPubkey)) {
     explainMissingPubkey(fetchedPubkey);
-    return false;
+    return null;
   }
   const referencePubkey = storedPubkey || pinnedPubkey;
   const keyChanged = !!referencePubkey && referencePubkey !== fetchedPubkey;
@@ -3211,6 +3230,9 @@ async function showApiTrustModal({
    Router
    ══════════════════════════════════════════════════════ */
 async function route() {
+  // The answer to a running read is the only copy of that note, so the read ends first.
+  navigationWaiting = viewInFlight;
+  if (viewInFlight) return;
   const signal = beginApiConfiguration();
   clearViewPow();
   // What the chat shows may exist nowhere else: notes that were read, links, messages not sent yet.
@@ -3257,11 +3279,11 @@ async function route() {
       if (hasNote) {
         addBotNotice('ERR_UNTRUSTED', null, 'error'); // the link stays in the address bar, a reload asks again
       } else {
-        if (!fromLink) { // the user's own saved server
+        if (!fromLink && pubkey === false) { // the user turned down the server saved here
           storageSet(LS_KEY, '');
           useApi(hostedDefaultApi(), knownPubkey(hostedDefaultApi()));
         }
-        history.replaceState(null, '', buildComposeUrl());
+        replaceUrl(buildComposeUrl());
       }
       startComposeWarmup();
       return;
@@ -3327,13 +3349,7 @@ function registerAgentTools(modelContext) {
   }
 }
 
-// The answer to a running read is the only copy of that note, so the read ends first.
-function onNavigation() {
-  navigationWaiting = viewInFlight;
-  if (!viewInFlight) return route();
-}
-
-window.addEventListener('popstate', onNavigation);
+window.addEventListener('popstate', route);
 
 /* ── Start ── */
 try {
