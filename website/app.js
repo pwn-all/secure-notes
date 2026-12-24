@@ -807,7 +807,10 @@ async function fetchJson(url, options = {}, timeoutMs = 7000) {
       if (err && err.name === 'AbortError') throw err;
       throw Object.assign(new Error('network error'), { network: true });
     }
-    const bytes = await readLimitedBytes(response, maxResponseBytes);
+    const bytes = await readLimitedBytes(response, maxResponseBytes).catch(err => {
+      // The connection may break while the answer arrives, too.
+      throw err?.name === 'TypeError' ? Object.assign(new Error('network error'), { network: true }) : err;
+    });
 
     if (verificationKey) {
       await verifyResponseSignature(response, bytes, verificationKey, {
@@ -2722,9 +2725,14 @@ async function startPresolveView() {
 
 async function revealNote() {
   if (viewInFlight || !isGateVisible()) return;
-  const init = isPowFresh(powCache.view) ? powCache.view : null;
+  const init = powCache.view;
   const nonce = presolvedViewNonce;
   if (!init || !nonce) return;
+  if (!isPowFresh(init)) { // the device slept past the refresh timer
+    clearViewPow();
+    startPresolveView();
+    return;
+  }
 
   const g = gate;
   const nid = curNid;

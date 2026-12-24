@@ -764,6 +764,24 @@ test('the size limit of a note comes from its own challenge, not from one reques
   assert.ok(allowed > 200000, allowed + ' bytes');
 });
 
+test('a proof that expired while the device slept is renewed by the click that needs it', async () => {
+  const { api, element, context, views } = await waitingNote();
+  const { now } = Date;
+  vm.runInNewContext('Date.now = () => real() + 600000', Object.assign(context, { real: now }));
+  await element('revealBtn').click();
+  await settle();
+  assert.equal(views().length, 0);
+  await element('revealBtn').click();
+  assert.equal(views().length, 1);
+  assert.match(api.chatText(), /only copy/);
+});
+
+test('a connection that breaks while the answer arrives is called unreachable', async () => {
+  const broken = () => new Response(new ReadableStream({ pull(controller) { controller.error(new TypeError('terminated')); } }));
+  const { api } = frontend({ fetchImpl: async () => broken() });
+  await assert.rejects(api.fetchJson('https://notes.example/info', { allowUnsigned: true, verifyPubkeyB64: null }), { network: true });
+});
+
 test('a browser that refuses to change its history loses no note and no pasted link', async () => {
   const { api, element, context } = await waitingNote({ url: otherUrl });
   context.history.pushState = context.history.replaceState = () => { throw new Error('too many calls'); };
