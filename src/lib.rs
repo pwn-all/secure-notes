@@ -91,8 +91,10 @@ const MAX_CHALLENGE_TTL_SECS: u64 = 86_400;
 const JSON_BODY_OVERHEAD_BYTES: usize = 2048;
 /// One client may hold this share of `MAX_CONCURRENT_API_REQUESTS` with unfinished uploads.
 const UPLOADS_PER_CLIENT_DIVISOR: usize = 8;
-/// Once this table is half full, one client may hold this share of `MAX_ACTIVE_CHALLENGES`.
+/// Once this table is half full, one client may hold this share of `MAX_ACTIVE_CHALLENGES`,
+/// but always enough for a page that creates and reads, and a reload of it.
 const CHALLENGES_PER_CLIENT_DIVISOR: usize = 256;
+const CHALLENGES_PER_CLIENT_MIN: usize = 4;
 /// Once the note store is half full, one client may hold this share of it.
 const STORE_PER_CLIENT_DIVISOR: usize = 8;
 /// A read note leaves in copies of this size, so a slow reader never holds the whole buffer.
@@ -1523,7 +1525,7 @@ async fn init_handler(
                 .values()
                 .filter(|c| c.client_key == client_key)
                 .count()
-                >= (max / CHALLENGES_PER_CLIENT_DIVISOR).max(1)
+                >= (max / CHALLENGES_PER_CLIENT_DIVISOR).max(CHALLENGES_PER_CLIENT_MIN)
         {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1533,7 +1535,8 @@ async fn init_handler(
             .with_retry_after(30));
         }
 
-        let active_challenges = challenges.len();
+        // An expired one may still wait for its upload, but says nothing about the load.
+        let active_challenges = challenges.values().filter(|c| c.expires_at > now).count();
         let load_bits = match active_challenges {
             0..=100 => 0,
             101..=300 => 1,
@@ -3072,6 +3075,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn challenges_kept_for_running_uploads_do_not_count_as_load() {
+        let mut config = test_config();
+        config.pow_bits_create_max = config.pow_bits_create + 4;
+        let base_bits = config.pow_bits_create;
+        let state = AppState::new(config);
+        let app = build_router(state.clone());
+        let (challenge, _) = init_once(&app, "create").await;
+        let mut challenges = state.inner.challenges.lock().await;
+        let mut entry = challenges.remove(&challenge).unwrap();
+        entry.expires_at = now_ts() - 1;
+        challenges.extend((0..200).map(|n| (n.to_string(), entry.clone())));
+        drop(challenges);
+        assert_eq!(init_once(&app, "create").await.1.bits, base_bits);
+        for entry in state.inner.challenges.lock().await.values_mut() {
+            entry.expires_at = now_ts() + 100;
+        }
+        assert_eq!(init_once(&app, "create").await.1.bits, base_bits + 1);
+    }
+
+    #[tokio::test]
     async fn a_few_clients_cannot_hold_every_challenge() {
         let mut config = test_config();
         config.max_active_challenges = 512;
@@ -3092,8 +3115,9 @@ mod tests {
         let refused = init(0).await;
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(refused.headers().contains_key(header::RETRY_AFTER));
-        assert_eq!(init(9).await.status(), StatusCode::OK);
-        assert_eq!(init(9).await.status(), StatusCode::OK);
+        for _ in 0..CHALLENGES_PER_CLIENT_MIN {
+            assert_eq!(init(9).await.status(), StatusCode::OK);
+        }
         assert_eq!(init(9).await.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(init(10).await.status(), StatusCode::OK);
     }
