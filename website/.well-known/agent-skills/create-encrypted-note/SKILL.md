@@ -51,7 +51,7 @@ another SecNote server. The full API, limits and errors are in `ORIGIN/index.md`
 `pip install argon2-cffi cryptography`
 
 ```python
-import base64, hashlib, json, os, struct, urllib.parse, urllib.request
+import base64, hashlib, json, os, re, struct, urllib.parse, urllib.request
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -60,9 +60,9 @@ ORIGIN = "https://notes.example"  # the SecNote instance
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def unb64u(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
-def call(path, body=None):
+def call(path, body=None, origin=ORIGIN):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(ORIGIN + path, data=data, headers={"content-type": "application/json"})
+    req = urllib.request.Request(origin + path, data=data, headers={"content-type": "application/json"})
     with urllib.request.urlopen(req) as r:
         return json.load(r)
 
@@ -90,10 +90,12 @@ def create(text, ttl=86400):
 def read(link):
     url = urllib.parse.urlsplit(link)
     nid, key = urllib.parse.parse_qs(url.query)["p"][0], unb64u(url.fragment)
-    init = call("/api/v1/init?scope=view")
+    assert url.scheme == "https" and re.fullmatch(r"[A-Za-z0-9_-]{22}", nid)
+    origin = f"https://{url.netloc}"  # the note lives on the server the link names
+    init = call("/api/v1/init?scope=view", origin=origin)
     nonce = solve(init["pow"], hashlib.sha256(b"view:" + nid.encode()).digest())
     note = call(f"/api/v1/notes/{nid}/view", {"challenge": init["pow"]["challenge"], "nonce": nonce,
-                                              "view_token": b64u(hashlib.sha256(key).digest())})
+                                              "view_token": b64u(hashlib.sha256(key).digest())}, origin)
     raw = unb64u(note["blob"])
     return AESGCM(key).decrypt(raw[:12], raw[12:], None).decode()
 ```

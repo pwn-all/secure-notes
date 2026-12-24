@@ -68,7 +68,7 @@
       "Optional end-to-end encrypted file attachments (enabled by the operator)",
       "Self-hostable open-source backend",
       "Multilingual interface — 12 languages",
-      "GDPR compliant — no cookies, no tracking, no PII collected"
+      "Privacy by design — no cookies, no accounts, no tracking"
     ],
     "softwareVersion": "1.0",
     "license": "https://github.com/pwn-all/secure-notes/blob/main/LICENSE",
@@ -160,7 +160,7 @@
         "name": "Is SecNote GDPR compliant?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "Yes. SecNote collects no personally identifiable information, sets no cookies, and performs no user tracking. Server access logs are retained for up to 7 days for security purposes only. Data subject rights requests can be submitted to [[EMAIL]]."
+          "text": "SecNote is built for it: no cookies, no accounts, no tracking and no access logs of its own; a salted hash of the IP address is kept in memory only, against spam. Compliance of a given instance also depends on its operator and hosting. Data subject rights requests can be submitted to [[EMAIL]]."
         }
       },
       {
@@ -441,7 +441,7 @@
       <h3 class="pp-section-head">— Privacy Policy —</h3>
 
       <h3>11. Zero-Knowledge Architecture</h3>
-      <p>All notes are encrypted client-side with AES-256-GCM using the browser's native WebCrypto API before any data is sent to our servers. The encryption key is generated locally and exists only in the URL <code>#fragment</code> — browsers never include the fragment in HTTP requests, so the key is <em>never transmitted to the server</em>. The server stores only: an opaque note ID, the encrypted ciphertext, and a creation timestamp. We are technically incapable of reading note content.</p>
+      <p>All notes are encrypted client-side with AES-256-GCM using the browser's native WebCrypto API before any data is sent to our servers. The encryption key is generated locally and exists only in the URL <code>#fragment</code> — browsers never include the fragment in HTTP requests, so the key is <em>never transmitted to the server</em>. The server stores only: an opaque note ID, the encrypted ciphertext, its expiry time, and a hash of the token needed to read it. We are technically incapable of reading note content.</p>
 
       <h3>12. Data We Collect</h3>
       <p>We are committed to minimal data collection:</p>
@@ -449,8 +449,8 @@
         <li><strong>No cookies.</strong> We do not set any cookies.</li>
         <li><strong>No accounts.</strong> No registration or personal information is required or collected.</li>
         <li><strong>No tracking.</strong> We do not use analytics services, advertising pixels, or fingerprinting.</li>
-        <li><strong>Anti-spam hashing.</strong> For rate-limiting and spam prevention, a one-way SHA-256 hash of your IP address combined with a rotating server-side salt may be computed transiently in memory. This hash is never stored persistently, cannot be reversed to identify you, and is not shared with third parties.</li>
-        <li><strong>Server logs.</strong> Standard server access logs (IP address, timestamp, HTTP method, response code) may be retained for up to 7 days for security and operational purposes, after which they are automatically deleted.</li>
+        <li><strong>Anti-spam hashing.</strong> For rate-limiting and spam prevention, a one-way SHA-256 hash of your IP address (for IPv6, of its /64 network) combined with a random salt, renewed at every server start, is kept in memory. This hash is never stored persistently, cannot be reversed to identify you, and is not shared with third parties.</li>
+        <li><strong>Server logs.</strong> SecNote itself writes no access logs. A proxy or hosting provider in front of it may keep standard access logs (IP address, timestamp, HTTP method, response code); the Operator decides whether and for how long.</li>
       </ul>
 
       <h3>13. GDPR &amp; Data Subject Rights</h3>

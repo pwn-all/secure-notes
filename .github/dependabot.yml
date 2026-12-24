@@ -4,6 +4,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Updates merge without a review: give a bad release time to be noticed. Security fixes are not delayed.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     groups:
       dependencies:
@@ -15,4 +18,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Updates merge without a review: give a bad release time to be noticed. Security fixes are not delayed.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
