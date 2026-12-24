@@ -21,6 +21,7 @@ another SecNote server. The full API, limits and errors are in `ORIGIN/index.md`
 1. `GET ORIGIN/api/v1/init?scope=create` returns `pow` and `limits`.
 2. Take 32 random bytes as the key and 12 as the IV. Encrypt the UTF-8 text with AES-256-GCM (no additional data).
    `blob = base64url(iv || ciphertext || tag)` without padding; it must not exceed `limits.max_blob_bytes`.
+   A text that itself starts with the bytes `00 53 4E 46 01` must go into an envelope (see `pack` below).
 3. `view_token = base64url(SHA-256(key))`.
 4. Solve the proof of work with `payload_hash = SHA-256(ttl as 8-byte big-endian || ASCII bytes of blob)`. `ttl` is one
    of `limits.ttls` (43200 or 86400 seconds).
@@ -91,11 +92,18 @@ def solve(pow, payload_hash):
             found.append(nonce)
     return b64u(b"".join(found))
 
+def pack(text):
+    plain = text.encode()
+    if not plain.startswith(b"\0SNF\x01"):
+        return plain
+    head = json.dumps({"v": 1, "text": len(plain), "files": []}).encode()  # or it would be read as an envelope
+    return b"\0SNF\x01" + struct.pack(">I", len(head)) + head + plain
+
 def create(text, ttl=86400):
     pubkey = call("/info")["pubkey"]
     init = call("/api/v1/init?scope=create", pubkey=pubkey)
     key, iv = os.urandom(32), os.urandom(12)
-    blob = b64u(iv + AESGCM(key).encrypt(iv, text.encode(), None))
+    blob = b64u(iv + AESGCM(key).encrypt(iv, pack(text), None))
     nonce = solve(init["pow"], hashlib.sha256(struct.pack(">Q", ttl) + blob.encode()).digest())
     note = call("/api/v1/notes", {"alg": "aes-256-gcm", "challenge": init["pow"]["challenge"], "nonce": nonce, "ttl": ttl,
                                   "blob": blob, "view_token": b64u(hashlib.sha256(key).digest())}, pubkey)

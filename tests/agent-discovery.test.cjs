@@ -48,6 +48,7 @@ def module(name, **attrs): sys.modules[name] = types.ModuleType(name); vars(sys.
 class AESGCM:
     def __init__(self, key): pass
     def decrypt(self, iv, data, aad): return data
+    def encrypt(self, iv, data, aad): return data
 class Ed25519PublicKey:
     @classmethod
     def from_public_bytes(cls, raw): return cls()
@@ -60,14 +61,16 @@ module("cryptography.hazmat.primitives.asymmetric.ed25519", Ed25519PublicKey=Ed2
 module("cryptography.hazmat.primitives.ciphers.aead", AESGCM=AESGCM)
 exec(sys.stdin.read())
 
-calls, answer, POW = [], {}, {"alg": "argon2id-leading-zero-bits", "bits": 4, "rounds": 2, "challenge": "A" * 32,
+calls, sent, answer, POW = [], [], {}, {"alg": "argon2id-leading-zero-bits", "bits": 4, "rounds": 2, "challenge": "A" * 32,
                               "params": {"m_kib": 4096, "t": 1, "p": 1}}
 class Response(io.BytesIO):
     status = 200
     headers = property(lambda self: {"x-secnote-sig-v2": answer.get("signature", b64u(b"good"))})
 def urlopen(req, timeout):
     calls.append(req.full_url)
-    body = {"pubkey": "K" * 43, "pow": {**POW, **answer.get("pow", {})}, "blob": b64u(bytes(12) + answer.get("plain", b""))}
+    if req.data: sent.append(json.loads(req.data))
+    body = {"pubkey": "K" * 43, "pow": {**POW, **answer.get("pow", {})}, "nid": "n" * 22,
+            "blob": b64u(bytes(12) + answer.get("plain", b""))}
     return Response(json.dumps(body).encode())
 urllib.request.urlopen = urlopen
 link = "/?p=" + "n" * 22 + "&pin=" + "K" * 43 + "#" + b64u(bytes(32))
@@ -90,6 +93,9 @@ for plain, expected in [
 ]:
     answer["plain"] = plain
     assert read(ORIGIN + link) == expected, read(ORIGIN + link)
+for text in ["пароль", "\0SNF\x01abcd"]:  # the second would be taken for a damaged envelope if it was sent as it is
+    assert create(text).startswith(ORIGIN + "/?p=" + "n" * 22 + "&pin=" + "K" * 43 + "#")
+    assert unpack(unb64u(sent[-1]["blob"])[12:]) == (text, []), sent[-1]
 refused(lambda: read("https://elsewhere.example" + link)); assert calls == []
 refused(lambda: read(ORIGIN + link.replace("/?", "/?api=https%3A%2F%2Felsewhere.example&"))); assert calls == []
 refused(lambda: read(ORIGIN + link.replace("n" * 22, "../info"))); assert calls == []
@@ -102,7 +108,7 @@ for bad in [{"alg": "other"}, {"bits": 40}, {"rounds": 10**9}, {"params": {"m_ki
 print("ok")
 `;
 
-test('the published Python example reads text and files, and refuses other servers and unsigned answers', (t) => {
+test('the published Python example creates notes, reads text and files, and refuses other servers and unsigned answers', (t) => {
   if (spawnSync('python3', ['--version']).status !== 0) return t.skip('python3 is not installed');
   const [, code] = /```python\n([\s\S]*?)```/.exec(read('.well-known/agent-skills/create-encrypted-note/SKILL.md').toString('utf8'));
   for (const flags of [[], ['-O']]) { // -O drops assert statements, so the checks must not rely on them
