@@ -82,14 +82,14 @@ nonce     = base64url(solutions[0] ‖ solutions[1] ‖ … )
 
 The server, in order:
 
-1. Looks up the challenge; rejects unknown, expired, wrong-IP or wrong-scope challenges (these cost no Argon2 work). Expiry is judged by the time the request headers arrived, so a slow upload does not invalidate its proof.
+1. Looks up the challenge; rejects unknown, expired or wrong-scope challenges and those of another client (an IPv4 address or an IPv6 /64 network) (these cost no Argon2 work). Expiry is judged by the time the request headers arrived, so a slow upload does not invalidate its proof.
 2. Decodes `nonce`; it must be exactly `rounds × 8` bytes (`invalid_nonce`, the challenge stays usable because no work was done).
 3. Removes the challenge from the table. From here on the challenge is spent whatever the outcome, so one challenge can trigger at most one verification; a second request with the same challenge fails with `invalid_challenge`.
 4. Rejects nonces whose 8-byte chunks are not pairwise distinct (`invalid_pow`), so one solution cannot be presented `rounds` times.
 5. Computes `salt` from the stored challenge bytes and the payload hash of the *received* request.
 6. For each chunk, in order, computes the tag and stops at the first chunk without `bits` leading zero bits (`invalid_pow`). A garbage proof therefore costs the server exactly one evaluation (≈ 1.1 ms).
 
-Argon2id verification runs on the blocking thread pool behind a semaphore of `POW_VERIFY_CONCURRENCY` permits (default: CPU count, max 64). A permit belongs to the computation, so a caller that disconnects does not free it early. Peak verifier memory is `POW_VERIFY_CONCURRENCY × POW_ARGON2_M_KIB`; with the defaults on a 4-core host that is 16 MiB. Invalid proofs count towards the per-IP failure window (3 failures → ban for `BAN_SHORT_SECS`), and every verification needs a fresh challenge from the rate-limited `/api/v1/init` (30 per minute per IP by default), which bounds how many evaluations one address can force.
+Argon2id verification runs on the blocking thread pool behind a semaphore of `POW_VERIFY_CONCURRENCY` permits (default: CPU count, max 64). A permit belongs to the computation, so a caller that disconnects does not free it early. Peak verifier memory is `POW_VERIFY_CONCURRENCY × POW_ARGON2_M_KIB`; with the defaults on a 4-core host that is 16 MiB. Invalid proofs count towards the client's failure window (3 failures → ban for `BAN_SHORT_SECS`), and every verification needs a fresh challenge from the rate-limited `/api/v1/init` (30 per minute per client by default), which bounds how many evaluations one client can force.
 
 ## 6. Parameter ranges
 
@@ -124,7 +124,7 @@ Load scaling: +1 bit above 100 active challenges, +2 above 300, +3 above 800, +4
 
 ## 8. Known limits and future work
 
-- Memory-hardness narrows but does not close the gap to a dedicated attacker; the per-IP bans and rate limits remain the primary flood control. Behind a reverse proxy those keys see one IP unless the proxy is listed in `TRUSTED_PROXIES`.
+- Memory-hardness narrows but does not close the gap to a dedicated attacker; the per-client bans and rate limits remain the primary flood control. Behind a reverse proxy every visitor is the same client unless the proxy is listed in `TRUSTED_PROXIES`.
 - Plain-JavaScript Argon2 is ≈ 12× slower than native code on the same core. A WebAssembly build would narrow that further but is blocked by Tor Browser at the Safer/Safest security levels, which SecNote supports on purpose; it could be offered as an optional accelerator with the JS implementation as the fallback.
 - Argon2id is used as a pure work function here, not as a password hash. No secret is derived from it, so no KDF-strength arguments apply; only the cost asymmetry matters.
 - Privacy Pass style tokens (RFC 9576–9578) would let repeat users skip the proof entirely; that requires an issuer and is out of scope for a RAM-only service with no accounts.

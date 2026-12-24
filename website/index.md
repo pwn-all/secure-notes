@@ -27,7 +27,7 @@ SecNote is a free, open-source, browser-based tool for sending one-time encrypte
 
 **Base URL:** `/`
 
-Creating and reading notes require an Argon2id Proof-of-Work challenge solved client-side, with several independent solutions per request. Argon2id is the only scheme. There is no API key or OAuth; the PoW and per-IP rate limits prevent bulk automated abuse. Protocol and test vectors: `docs/pow-spec.md` in the source repository.
+Creating and reading notes require an Argon2id Proof-of-Work challenge solved client-side, with several independent solutions per request. Argon2id is the only scheme. There is no API key or OAuth; the PoW and rate limits per client (an IPv4 address or an IPv6 /64 network) prevent bulk automated abuse. Protocol and test vectors: `docs/pow-spec.md` in the source repository.
 
 ### Initialize PoW challenge
 
@@ -124,7 +124,7 @@ Errors are `{ "ok": false, "error": { "code": "<code>", "message": "<text>" } }`
 | 400 | `invalid_nonce`, `invalid_view_token` | fix the encoding or length; the challenge is still unused |
 | 408 | `request_timeout` | the body arrived too slowly, or the server took too long to handle the request; retry with a new challenge |
 | 413 | `blob_too_large`, `body_too_large`, `plaintext_too_large` | send less (see `limits`) |
-| 429 | `rate_limited` | too many requests, too many unfinished uploads at once, or too much stored from this address while the server is more than half full; wait `Retry-After` seconds |
+| 429 | `rate_limited` | too many requests, unused challenges or unfinished uploads, or too much stored from this address while the server is more than half full; wait `Retry-After` seconds |
 | 503 | `server_busy` | retry later |
 
 Responses after the request body was read carry an Ed25519 signature in `x-secnote-sig-v2` over the request context and the raw response body; verify it against the `pubkey` you pinned when you need protection against a tampering network. The format is in the source README.

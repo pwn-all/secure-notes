@@ -50,7 +50,7 @@ No apps to install, no packages to build, no runtime to configure. Works in air-
 | Memory-hard, payload-bound PoW | Argon2id (RFC 9106, 4 MiB per evaluation) over each 8-byte `nonce` chunk with salt `SHA-256(domain ‖ challenge ‖ SHA-256(ttl ‖ blob))`; `rounds` distinct solutions per request; pure-JS client without WebAssembly. There is no other scheme and no fallback. See [docs/pow-spec.md](docs/pow-spec.md) |
 | One-time challenge | A challenge is removed before its proof is verified (one challenge = at most one Argon2id verification, a rejected proof burns it); notes are consumed atomically on read |
 | Optional encrypted files | With `MAX_FILE_BYTES` > 0, files are packed into the same AES-256-GCM blob in the browser; the server only enforces sizes and never sees names, types or contents |
-| IP privacy | Anti-abuse state keyed on `SHA-256(IP ‖ server_salt)`; raw IPs never stored |
+| IP privacy | Anti-abuse state keyed on `SHA-256(IP ‖ server_salt)`, for IPv6 of the /64 network; raw IPs never stored |
 | Ephemeral salt | `server_salt` is random per process start; all anti-abuse state lost on restart |
 | Authenticated API responses | Ed25519 signatures bind response bytes, status, method, path/query, request body hash, and a fresh client nonce; protection requires a trusted frontend and signing key |
 | Strict CSP | `default-src 'none'` with minimal allowlist |
@@ -155,9 +155,9 @@ docker run -d \
   secnote
 ```
 
-On startup the container runs certbot, which keeps certificates that are not due for renewal. If certbot fails, the server starts with the current certificate as long as it has not expired. The `/etc/letsencrypt` volume persists ACME material. The entrypoint copies the certificate and private key into `/run/secnote` with restricted access, then drops root privileges before running the server. The application retains only `NET_BIND_SERVICE` for low listener ports, or no capabilities for high ports, and enables `no_new_privs`.
+On startup the container runs certbot, which keeps certificates that are not due for renewal. If certbot fails, the server starts with the current certificate as long as it covers `DOMAIN` and has not expired. The `/etc/letsencrypt` volume persists ACME material. The entrypoint copies the certificate and private key into `/run/secnote` with restricted access, then drops root privileges before running the server. The application retains only `NET_BIND_SERVICE` for low listener ports, or no capabilities for high ports, and enables `no_new_privs`.
 
-The entrypoint does not schedule ongoing renewal. Configure an ACME renewal service; standalone validation requires a free port 80, so use a suitable DNS/webroot validation or a separate ACME listener for renewal while SecNote is running. After renewal, update the running container's private copies and request TLS reload:
+The entrypoint does not schedule ongoing renewal. Configure an ACME renewal service; standalone validation requires a free port 80, so use a suitable DNS/webroot validation or a separate ACME listener for renewal while SecNote is running. After renewal, update the running container's private copy and request TLS reload:
 
 ```bash
 docker exec --user 0 secnote /app/entrypoint.sh --reload-tls
@@ -222,16 +222,18 @@ Unset and empty variables use the default. The server refuses to start with a va
 | `PUBLISH_PASSPORT` | `1` | Include the instance passport (version, start time, binary SHA-256, hardening flags) in the signed `/info` response; `0` omits it |
 | `MAX_NOTE_STORAGE_BYTES` | `67108864` | Budget for encoded ciphertext in the store and in read responses still being sent (64 MiB); excludes map overhead, TLS, and request buffers. Once the store is half full, a client that holds more than an eighth of it receives 429 until its share fades (within a day) |
 | `MAX_NOTES` | `50000` | Maximum active notes |
-| `MAX_ACTIVE_CHALLENGES` | `10000` | Maximum active PoW challenges |
+| `MAX_ACTIVE_CHALLENGES` | `10000` | Maximum active PoW challenges. Once the table is half full, a client that holds 1/256 of it unused (39 by default) receives 429 for another one |
 | `MAX_TRACKING_ENTRIES` | `100000` | Maximum entries in each anti-abuse tracking map |
-| `MAX_CONCURRENT_API_REQUESTS` | `64` | API requests processed concurrently, clamped to 1–1024; excess requests receive 503. One client may hold an eighth of them (at least one) with unfinished uploads and receives 429 beyond that; all clients together may hold three quarters, so reading keeps working while uploads stall |
-| `POW_FAIL_WINDOW_SECS` | `600` | Window for counting PoW failures per IP |
+| `MAX_CONCURRENT_API_REQUESTS` | `64` | API requests processed concurrently, clamped to 1–1024; excess requests receive 503. One client may hold an eighth of them (at least one) with unfinished uploads and receives 429 beyond that; all clients together may hold three quarters (at least one), so with two or more reading keeps working while uploads stall |
+| `POW_FAIL_WINDOW_SECS` | `600` | Window for counting PoW failures per client |
 | `BAN_SHORT_SECS` | `300` | Ban after 3 failures within the window; each further failure within it bans again |
 | `SIGNING_KEY` | (random at startup) | Base64url-encoded 32-byte Ed25519 signing key seed. Set this to keep the public key stable across restarts so pinned clients don't need to re-trust after a redeploy |
 | `CLEANUP_INTERVAL_SECS` | `30` | Expired entry cleanup interval |
-| `RATE_INIT_PER_MIN` | `30` | `/api/v1/init` rate limit per IP; `0` switches it off |
-| `RATE_CREATE_PER_MIN` | `30` | Note creation rate limit per IP; `0` switches it off, together with the per-client limits on unfinished uploads and on the share of the store |
-| `RATE_VIEW_PER_MIN` | `60` | Note reading rate limit per IP; `0` switches it off |
+| `RATE_INIT_PER_MIN` | `30` | `/api/v1/init` rate limit per client; `0` switches it off, together with the per-client limit on unused challenges |
+| `RATE_CREATE_PER_MIN` | `30` | Note creation rate limit per client; `0` switches it off, together with the per-client limits on unfinished uploads and on the share of the store |
+| `RATE_VIEW_PER_MIN` | `60` | Note reading rate limit per client; `0` switches it off |
+
+In all of these limits a client is one IPv4 address or one IPv6 /64 network.
 
 `POW_ALG` no longer exists as a switch: the server refuses to start if it is set to anything but `argon2id`, and if any `POW_BITS*` value exceeds 12 (an old SHA-256 difficulty such as 17 would mean hours of Argon2id work per note).
 

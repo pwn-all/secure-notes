@@ -91,8 +91,8 @@ const MAX_CHALLENGE_TTL_SECS: u64 = 86_400;
 const JSON_BODY_OVERHEAD_BYTES: usize = 2048;
 /// One client may hold this share of `MAX_CONCURRENT_API_REQUESTS` with unfinished uploads.
 const UPLOADS_PER_CLIENT_DIVISOR: usize = 8;
-/// All clients together leave this share of it to other requests, so notes stay readable.
-const RESERVED_FROM_UPLOADS_DIVISOR: usize = 4;
+/// Once this table is half full, one client may hold this share of `MAX_ACTIVE_CHALLENGES`.
+const CHALLENGES_PER_CLIENT_DIVISOR: usize = 256;
 /// Once the note store is half full, one client may hold this share of it.
 const STORE_PER_CLIENT_DIVISOR: usize = 8;
 /// A read note leaves in copies of this size, so a slow reader never holds the whole buffer.
@@ -518,16 +518,14 @@ struct ChallengeEntry {
     challenge_bytes: Vec<u8>,
     spec: PowSpec,
     expires_at: u64,
-    /// See `is_needed`.
-    body_grace_secs: u64,
 }
 
 impl ChallengeEntry {
-    /// A request that arrived before expiry may still be uploading, under the deadline of the
-    /// settings the challenge was issued with or of newer ones.
+    /// A request that arrived before expiry may still be uploading.
     fn is_needed(&self, config: &AppConfig, now: u64) -> bool {
-        let grace = self.body_grace_secs.max(self.scope.body_grace_secs(config));
-        self.expires_at.saturating_add(grace) > now
+        self.expires_at
+            .saturating_add(self.scope.body_grace_secs(config))
+            > now
     }
 }
 
@@ -619,7 +617,9 @@ impl NoteStore {
             .map_or(0, |share| share.left(limit, now))
             .min(used);
         let share = limit / STORE_PER_CLIENT_DIVISOR;
-        if used + cost > limit / 2 && held > 0 && held + cost > share {
+        let half_full =
+            used_bytes + blob_bytes > limit / 2 || (self.entries.len() + 1) * 2 > config.max_notes;
+        if half_full && held > 0 && held + cost > share {
             let excess = held - share.saturating_sub(cost);
             return Err(excess.div_ceil(StoredShare::fade_per_sec(limit)).max(1) as u64);
         }
@@ -833,8 +833,9 @@ impl UploadSlot {
             )
             .with_retry_after(5));
         }
+        // A quarter stays free for other requests, so notes stay readable. (A single permit is shared.)
         let all: usize = uploads.values().sum();
-        if all >= (requests - requests / RESERVED_FROM_UPLOADS_DIVISOR).max(1) {
+        if all >= (requests * 3 / 4).max(1) {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_busy",
@@ -1173,10 +1174,11 @@ impl PowScope {
         }
     }
 
-    /// How long a request body may take to arrive after its headers.
+    /// How long a request body may take to arrive after its headers. File uploads can be switched on
+    /// and off while one is arriving, so a create request always counts with the longer deadline.
     fn body_grace_secs(self, config: &AppConfig) -> u64 {
         match self {
-            Self::Create => config.request_timeout().as_secs(),
+            Self::Create => config.upload_timeout_secs.max(BASE_REQUEST_TIMEOUT_SECS),
             Self::View => BASE_REQUEST_TIMEOUT_SECS,
         }
     }
@@ -1501,17 +1503,34 @@ async fn init_handler(
     };
     let (challenge, spec, expires_at) = {
         let mut challenges = state.inner.challenges.lock().await;
-        if challenges.len() >= state.config().max_active_challenges {
+        let max = state.config().max_active_challenges;
+        if challenges.len() >= max / 2 {
             challenges.retain(|_, c| c.is_needed(&config, now));
         }
 
-        if challenges.len() >= state.config().max_active_challenges {
+        if challenges.len() >= max {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_busy",
                 "too many active challenges",
             )
             .with_retry_after(5));
+        }
+        // Challenges cost nothing to ask for, so a few addresses must not hold the whole table.
+        if challenges.len() >= max / 2
+            && state.config().rate_limits.init_per_minute > 0
+            && challenges
+                .values()
+                .filter(|c| c.client_key == client_key)
+                .count()
+                >= (max / CHALLENGES_PER_CLIENT_DIVISOR).max(1)
+        {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many unused challenges",
+            )
+            .with_retry_after(30));
         }
 
         let active_challenges = challenges.len();
@@ -1542,7 +1561,6 @@ async fn init_handler(
                 challenge_bytes,
                 spec,
                 expires_at,
-                body_grace_secs: scope.body_grace_secs(&config),
             },
         );
 
@@ -2406,6 +2424,9 @@ async fn register_pow_failure(state: &AppState, client_key: &str, now: u64) {
         return;
     }
     let entry = abuse.entry(client_key.to_owned()).or_default();
+    if entry.banned_until > now {
+        return; // this request was already running when the ban began
+    }
 
     if entry.window_start == 0 || now.saturating_sub(entry.window_start) > window {
         entry.window_start = now;
@@ -3043,7 +3064,87 @@ mod tests {
         assert_eq!(kept().await, 1, "only an upload may take longer now");
         *state.inner.active_config.write().unwrap() = Arc::new(test_config());
         state.cleanup_expired(expired + 60).await;
+        assert_eq!(kept().await, 1, "the upload that began meanwhile goes on");
+        state
+            .cleanup_expired(expired + DEFAULT_UPLOAD_TIMEOUT_SECS)
+            .await;
         assert_eq!(kept().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_few_clients_cannot_hold_every_challenge() {
+        let mut config = test_config();
+        config.max_active_challenges = 512;
+        let app = build_router(AppState::new(config));
+        let init = async |client: u8| {
+            let request = Request::builder()
+                .uri("/api/v1/init?scope=view")
+                .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, client], 443))))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap()
+        };
+        for client in 0..4 {
+            for _ in 0..64 {
+                assert_eq!(init(client).await.status(), StatusCode::OK);
+            }
+        }
+        let refused = init(0).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(init(9).await.status(), StatusCode::OK);
+        assert_eq!(init(9).await.status(), StatusCode::OK);
+        assert_eq!(init(9).await.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(init(10).await.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn uploads_leave_room_for_reading() {
+        for (requests, uploads) in [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (4, 3),
+            (5, 3),
+            (6, 4),
+            (7, 5),
+            (8, 6),
+            (64, 48),
+        ] {
+            let mut config = test_config();
+            config.max_concurrent_api_requests = requests;
+            let state = AppState::new(config);
+            let open: Vec<_> = (0..requests)
+                .map_while(|client| UploadSlot::acquire(&state, &client.to_string()).ok())
+                .collect();
+            assert_eq!(open.len(), uploads, "{requests}");
+        }
+    }
+
+    /// Few large notes and many small ones each stay below half; only their sum does not.
+    #[test]
+    fn a_half_empty_store_refuses_nobody() {
+        let mut config = test_config();
+        config.max_note_storage_bytes = 1_000_000;
+        config.max_notes = 100;
+        let mut notes = NoteStore::default();
+        for n in 0..40 {
+            notes.entries.insert(
+                n.to_string(),
+                NoteEntry {
+                    blob: String::new(),
+                    view_token_hash: [0; 32],
+                    expires_at: 2_000,
+                },
+            );
+        }
+        let mut charge = |bytes, used| notes.charge_client("busy", bytes, used, &config, 1_000);
+        assert_eq!(charge(10_000, 4_000), Ok(()));
+        assert_eq!(charge(120_000, 14_000), Ok(()));
+        assert!(
+            charge(120_000, 400_000).is_err(),
+            "more than half of the bytes"
+        );
     }
 
     #[tokio::test]
@@ -3113,7 +3214,6 @@ mod tests {
                 t_cost: 2,
             },
             expires_at: u64::MAX,
-            body_grace_secs: 0,
         };
         let verification = verify_pow(&state, &entry, vec![0; POW_NONCE_BYTES], [0; 32]);
         assert!(
@@ -3138,7 +3238,6 @@ mod tests {
         for blob_bytes in [100, 43_728, 20 * 1024 * 1024] {
             let mut notes = NoteStore::default();
             let store = |notes: &mut NoteStore, client: &str, nid: String, now: u64| {
-                notes.remove_expired(now);
                 notes.charge_client(client, blob_bytes, notes.blob_bytes, &config, now)?;
                 notes.blob_bytes += blob_bytes;
                 notes.entries.insert(
@@ -3151,7 +3250,7 @@ mod tests {
                 );
                 Ok::<(), u64>(())
             };
-            // Thirty attempts a minute for a day. (The blobs are empty here, so bytes never expire.)
+            // Thirty attempts a minute for a day, so no note expires meanwhile.
             let mut refused = 0;
             for attempt in 0..30 * 60 * 24 {
                 let now = 1_000_000 + attempt * 2;
@@ -3849,13 +3948,14 @@ mod tests {
     #[tokio::test]
     async fn parallel_failures_do_not_extend_the_ban() {
         let state = AppState::new(test_config());
-        for _ in 0..20 {
-            register_pow_failure(&state, "client", 1_000).await;
+        for late in 0..20 {
+            register_pow_failure(&state, "client", 1_000 + late).await;
         }
         let abuse = state.inner.abuse.lock().await;
         assert_eq!(
             abuse["client"].banned_until,
-            1_000 + state.config().ban_short_secs
+            1_002 + state.config().ban_short_secs,
+            "the third failure decides"
         );
     }
 

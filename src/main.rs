@@ -252,7 +252,11 @@ async fn redirect_http_to_https(
     headers: HeaderMap,
     uri: Uri,
 ) -> impl IntoResponse {
-    let requested_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    // HTTP/2 names the host in the request URI and need not send a Host header.
+    let requested_host = uri
+        .authority()
+        .map(Authority::as_str)
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()));
     let Some(authority) = authority_for_https(requested_host, &config) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -447,6 +451,29 @@ mod tests {
             authority_for_https(None, &config),
             Some("notes.example.com:8443".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_follows_the_host_of_http1_and_http2_requests() {
+        let config = RedirectState {
+            https_port: 443,
+            public_host: None,
+        };
+        let mut host = HeaderMap::new();
+        host.insert(header::HOST, HeaderValue::from_static("notes.example"));
+        for (headers, uri) in [
+            (host, "/?p=1"),
+            (HeaderMap::new(), "http://notes.example/?p=1"),
+        ] {
+            let response =
+                redirect_http_to_https(State(config.clone()), headers, uri.parse().unwrap())
+                    .await
+                    .into_response();
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                "https://notes.example/?p=1"
+            );
+        }
     }
 
     #[test]
