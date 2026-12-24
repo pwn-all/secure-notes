@@ -6,6 +6,12 @@ readonly APP_UID=65532 APP_GID=65532 RUNTIME_TLS_DIR=/run/secnote
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
+# Unexpired, and not a Let's Encrypt test certificate unless that is what was asked for.
+usable_certificate() {
+  openssl x509 -noout -checkend 0 -in "$1" >/dev/null 2>&1 || return 1
+  [[ "${LETSENCRYPT_STAGING:-0}" == 1 || "$(openssl x509 -noout -issuer -in "$1")" != *STAGING* ]]
+}
+
 mode="${1:-}"
 [[ $# -le 1 && ( -z "$mode" || "$mode" == "--reload-tls" ) ]] || fail "unsupported entrypoint arguments"
 current_uid="$(id -u)"
@@ -30,8 +36,14 @@ else
     [[ -n "$EMAIL" ]] || fail "EMAIL is required for automatic certificate setup"
     certbot_args=(certonly --standalone --non-interactive --agree-tos --keep-until-expiring --email "$EMAIL" -d "$DOMAIN")
     [[ "${LETSENCRYPT_STAGING:-0}" == 1 ]] && certbot_args+=(--staging)
-    # A failed renewal must not take down a server whose certificate is still there: the check below decides.
-    certbot "${certbot_args[@]}" || echo "WARNING: certbot failed; continuing only if a certificate already exists" >&2
+    current="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"
+    # certbot would keep an unexpired test certificate.
+    [[ -e "$current" ]] && ! usable_certificate "$current" && certbot_args+=(--force-renewal)
+    # A failed renewal must not take down a server whose certificate still works.
+    if ! certbot "${certbot_args[@]}"; then
+      usable_certificate "$current" || fail "certbot failed and there is no usable certificate for ${DOMAIN}"
+      echo "WARNING: certbot failed; continuing with the current certificate" >&2
+    fi
   fi
 
   export TLS_CERT_PATH="/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"

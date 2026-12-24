@@ -27,21 +27,37 @@ LETSENCRYPT_DIR="${LETSENCRYPT_DIR:-/etc/letsencrypt/live}"
 CERT_PATH="${LETSENCRYPT_DIR}/${DOMAIN}/fullchain.pem"
 KEY_PATH="${LETSENCRYPT_DIR}/${DOMAIN}/privkey.pem"
 
+# Unexpired, and not a Let's Encrypt test certificate unless that is what was asked for.
+usable_certificate() {
+  [[ -s "${CERT_PATH}" && -s "${KEY_PATH}" ]] || return 1
+  openssl x509 -noout -checkend 0 -in "${CERT_PATH}" >/dev/null 2>&1 || return 1
+  [[ "${LETSENCRYPT_STAGING:-0}" == "1" || "$(openssl x509 -noout -issuer -in "${CERT_PATH}")" != *STAGING* ]]
+}
+
+if ! command -v openssl >/dev/null 2>&1; then
+  echo "openssl is required but was not found in PATH."
+  exit 1
+fi
+
 # ---------------------------------------------------------------------------
-# Obtain certificate if not present
+# Obtain certificate if there is no usable one
 # ---------------------------------------------------------------------------
-if [[ -f "${CERT_PATH}" && -f "${KEY_PATH}" ]]; then
+if usable_certificate; then
   echo "Certificate already exists:"
-  echo "  cert: ${CERT_PATH}"
-  echo "  key : ${KEY_PATH}"
 else
+  # certbot always writes to <config dir>/live/<domain>.
+  if [[ "${LETSENCRYPT_DIR}" != */live ]]; then
+    echo "No usable certificate in ${LETSENCRYPT_DIR}/${DOMAIN}, and certbot can only create one in a directory named live."
+    exit 1
+  fi
+
   if ! command -v certbot >/dev/null 2>&1; then
     echo "certbot is required but was not found in PATH."
     exit 1
   fi
 
   if [[ "${EUID}" -ne 0 ]]; then
-    echo "Run as root (or via sudo) to bind :80 and write /etc/letsencrypt."
+    echo "Run as root (or via sudo) to bind :80 and write ${LETSENCRYPT_DIR%/live}."
     exit 1
   fi
 
@@ -52,18 +68,25 @@ else
     --non-interactive
     --agree-tos
     --keep-until-expiring
+    --config-dir "${LETSENCRYPT_DIR%/live}"
     --email "${EMAIL}"
     -d "${DOMAIN}"
   )
 
   [[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] && cmd+=(--staging)
+  # certbot would keep an unexpired test certificate.
+  [[ -e "${CERT_PATH}" ]] && cmd+=(--force-renewal)
 
   "${cmd[@]}"
 
+  if ! usable_certificate; then
+    echo "certbot finished without a usable certificate at ${CERT_PATH}; ${ENV_FILE} was not changed."
+    exit 1
+  fi
   echo "Certificate ready:"
-  echo "  cert: ${CERT_PATH}"
-  echo "  key : ${KEY_PATH}"
 fi
+echo "  cert: ${CERT_PATH}"
+echo "  key : ${KEY_PATH}"
 
 # ---------------------------------------------------------------------------
 # Write TLS paths into .env
@@ -91,6 +114,12 @@ set_env_var() {
 set_env_var "TLS_CERT_PATH" "${CERT_PATH}"
 set_env_var "TLS_KEY_PATH"  "${KEY_PATH}"
 set_env_var "PUBLIC_HOST" "${DOMAIN}"
+
+# Without a stored key every restart makes a new one, which returning browsers refuse.
+if [[ -z "${SIGNING_KEY:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?SIGNING_KEY=[^[:space:]]' "${ENV_FILE}"; then
+  set_env_var "SIGNING_KEY" "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+  echo "A new signing key was stored in ${ENV_FILE}. Back it up privately and never share it."
+fi
 
 echo ".env updated → ${ENV_FILE}"
 if [[ "${EUID}" == 0 ]]; then

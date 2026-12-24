@@ -111,8 +111,9 @@ sudo ./scripts/1click.sh example.com admin@example.com
 ```
 
 - Runs certbot in standalone mode (binds `:80` temporarily — requires root and a free port 80).
-- Idempotent: skips certbot if the certificate files already exist.
+- Idempotent: skips certbot while a working certificate exists. An expired certificate, or a staging one when you switch to production, is replaced.
 - Creates `.env` from `.env.example` if it doesn't exist yet, then sets `TLS_CERT_PATH`, `TLS_KEY_PATH`, and `PUBLIC_HOST` automatically.
+- Stores a new random `SIGNING_KEY` if none is set, and never replaces an existing one. Back it up privately: browsers that trusted the server refuse a different key.
 - Writes `.env` with mode 0600. With `sudo`, the file belongs to root.
 
 For production, build the release binary and run it through a service configured for a dedicated user:
@@ -121,13 +122,13 @@ For production, build the release binary and run it through a service configured
 cargo build --release --locked
 ```
 
-Configure the service manager to load the private `.env` and grant the service user read access to private certificate copies. Use high listener ports behind an ingress or grant only the low-port bind capability. An ordinary `cargo run` cannot read the root-owned `.env` and Let's Encrypt private key created by this setup. Keep those files private. Set a stable `SIGNING_KEY` before publishing, and configure certificate renewal followed by SIGHUP to the running server.
+Configure the service manager to load the private `.env` and grant the service user read access to private certificate copies. Use high listener ports behind an ingress or grant only the low-port bind capability. An ordinary `cargo run` cannot read the root-owned `.env` and Let's Encrypt private key created by this setup. Keep those files private, and configure certificate renewal followed by SIGHUP to the running server.
 
 **Optional env vars for the script:**
 
 | Variable | Default | Description |
 |---|---|---|
-| `LETSENCRYPT_DIR` | `/etc/letsencrypt/live` | Base directory for certificate files |
+| `LETSENCRYPT_DIR` | `/etc/letsencrypt/live` | Directory with the `<domain>/fullchain.pem` and `privkey.pem` files. For certbot to create them, it must be the `live` directory of a certbot configuration directory |
 | `LETSENCRYPT_STAGING` | `0` | Set to `1` to use Let's Encrypt staging CA (for testing) |
 | `ENV_FILE` | `<repo-root>/.env` | Path to the `.env` file to write |
 
@@ -154,7 +155,7 @@ docker run -d \
   secnote
 ```
 
-On startup the container runs certbot, which keeps certificates that are not due for renewal. The `/etc/letsencrypt` volume persists ACME material. The entrypoint copies the certificate and private key into `/run/secnote` with restricted access, then drops root privileges before running the server. The application retains only `NET_BIND_SERVICE` for low listener ports, or no capabilities for high ports, and enables `no_new_privs`.
+On startup the container runs certbot, which keeps certificates that are not due for renewal. If certbot fails, the server starts with the current certificate as long as it has not expired. The `/etc/letsencrypt` volume persists ACME material. The entrypoint copies the certificate and private key into `/run/secnote` with restricted access, then drops root privileges before running the server. The application retains only `NET_BIND_SERVICE` for low listener ports, or no capabilities for high ports, and enables `no_new_privs`.
 
 The entrypoint does not schedule ongoing renewal. Configure an ACME renewal service; standalone validation requires a free port 80, so use a suitable DNS/webroot validation or a separate ACME listener for renewal while SecNote is running. After renewal, update the running container's private copies and request TLS reload:
 
@@ -164,7 +165,7 @@ docker exec --user 0 secnote /app/entrypoint.sh --reload-tls
 
 Confirm `TLS certificate reloaded without restarting the server` in the server logs. A malformed certificate/key pair keeps the previous active TLS configuration. Successful reload preserves notes and the signing key; restarting the container clears notes.
 
-Set `-e LETSENCRYPT_STAGING=1` to use the Let's Encrypt staging CA while testing.
+Set `-e LETSENCRYPT_STAGING=1` to use the Let's Encrypt staging CA while testing. Without it, the next start replaces the staging certificate with a real one.
 
 ### Bring your own certificate
 

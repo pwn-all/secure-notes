@@ -3,7 +3,23 @@ const assert = require('node:assert/strict');
 const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync, readdirSync, rmSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { tmpdir } = require('node:os');
-const { spawnSync } = require('node:child_process');
+const { spawnSync, execFileSync } = require('node:child_process');
+
+const EXPIRED_CERTIFICATE = `-----BEGIN CERTIFICATE-----
+MIIBgzCCASmgAwIBAgIUaGeUeBciuCpS7UqneBMHQEFl/qYwCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMZXhhbXBsZS50ZXN0MB4XDTIwMDEwMTAwMDAwMFoXDTIwMDEw
+MjAwMDAwMFowFzEVMBMGA1UEAwwMZXhhbXBsZS50ZXN0MFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEifAj1XwNfd0Q9Smdb6408E45ih50opgPJ+220k5Kp3XQYZHi
+dYJYMx7UgqjNiWwRwGwgz5EvPDI3YtkIBvgeL6NTMFEwHQYDVR0OBBYEFMDNW0lF
+RWbG8l8Qzqog3j5SaFSiMB8GA1UdIwQYMBaAFMDNW0lFRWbG8l8Qzqog3j5SaFSi
+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAOy46XCQRbjk5U32
+X5MpGEI7oflTpbMvJvO8Bgsex/BoAiAEYnOvMgqjnkqjMQ78vG9Hi6DMzruihbTz
+7in1QhUa8g==
+-----END CERTIFICATE-----
+`;
+const certificate = issuer => execFileSync('openssl', ['req', '-x509', '-newkey', 'ec',
+  '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', '/dev/null', '-days', '30',
+  '-subj', `/O=${issuer}/CN=example.test`], { stdio: ['ignore', 'pipe', 'ignore'] });
 
 // Exercise the real shell branches without needing root or Linux capabilities.
 // Absolute runtime/ACME paths are relocated into a private temporary directory;
@@ -120,17 +136,43 @@ test('automatic TLS setup passes staging safely and drops privileges before exec
   } finally { h.dispose(); }
 });
 
-test('a failed renewal keeps serving the certificate on disk and stops only without one', () => {
+test('a failed renewal keeps serving a certificate that still works and stops otherwise', () => {
   const h = harness();
   try {
     const env = { TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test', CERTBOT_FAILS: '1' };
-    const kept = h.run(env);
+    const run = (pem, extra = {}) => {
+      writeFileSync(join(h.sources, 'fullchain.pem'), pem);
+      return h.run({ ...env, ...extra });
+    };
+    const kept = run(certificate('Test CA'));
     assert.equal(kept.status, 0, kept.stderr);
     assert.match(kept.stderr, /WARNING: certbot failed/);
+    const staging = certificate("(STAGING) Let's Encrypt");
+    assert.equal(run(staging, { LETSENCRYPT_STAGING: '1' }).status, 0);
+    for (const unusable of [EXPIRED_CERTIFICATE, staging, 'no certificate']) {
+      const stopped = run(unusable);
+      assert.equal(stopped.status, 1);
+      assert.match(stopped.stderr, /no usable certificate for example\.test/);
+    }
     rmSync(join(h.sources, 'privkey.pem'));
-    const missing = h.run(env);
+    const missing = run(certificate('Test CA'));
     assert.equal(missing.status, 1);
     assert.match(missing.stderr, /did not provide readable TLS files/);
+  } finally { h.dispose(); }
+});
+
+test('switching from the staging CA to production replaces the test certificate', () => {
+  const h = harness();
+  try {
+    const env = { TLS_CERT_PATH: '', TLS_KEY_PATH: '', DOMAIN: 'example.test', EMAIL: 'admin@example.test' };
+    writeFileSync(join(h.sources, 'fullchain.pem'), certificate("(STAGING) Let's Encrypt"));
+    h.run({ ...env, LETSENCRYPT_STAGING: '1' });
+    assert.ok(!h.log().includes('--force-renewal'));
+    h.run(env);
+    assert.equal(h.log().split('--force-renewal').length - 1, 1);
+    writeFileSync(join(h.sources, 'fullchain.pem'), certificate('Test CA'));
+    h.run(env);
+    assert.equal(h.log().split('--force-renewal').length - 1, 1, 'a working certificate is kept');
   } finally { h.dispose(); }
 });
 
