@@ -7,7 +7,7 @@ edition = "2024"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 axum = { version = "0.8.9", features = ["http2"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 ed25519-dalek = "3"
 dotenvy = "0.15"
 http-body-util = { version = "0.1.5", features = ["channel"] }
