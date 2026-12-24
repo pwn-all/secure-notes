@@ -84,10 +84,15 @@ const DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = 120;
 const UPLOAD_TIMEOUT_SECS_MAX: u64 = 600;
 const GENERATED_NID_BYTES: usize = 16;
 const GENERATED_NID_B64_LEN: usize = 22;
+/// A client needs time to solve a challenge; the official one accepts at most a day.
+const MIN_CHALLENGE_TTL_SECS: u64 = 30;
+const MAX_CHALLENGE_TTL_SECS: u64 = 86_400;
 /// JSON around the blob of a create request, and the whole body of every other request.
 const JSON_BODY_OVERHEAD_BYTES: usize = 2048;
 /// One client may hold this share of `MAX_CONCURRENT_API_REQUESTS` with unfinished uploads.
 const UPLOADS_PER_CLIENT_DIVISOR: usize = 8;
+/// All clients together leave this share of it to other requests, so notes stay readable.
+const RESERVED_FROM_UPLOADS_DIVISOR: usize = 4;
 /// Once the note store is half full, one client may hold this share of it.
 const STORE_PER_CLIENT_DIVISOR: usize = 8;
 /// A read note leaves in copies of this size, so a slow reader never holds the whole buffer.
@@ -226,7 +231,8 @@ impl AppConfig {
 
         Ok(Self {
             server_salt: random_bytes(32),
-            challenge_ttl_secs: setting(get, "CHALLENGE_TTL_SECS", 150)?,
+            challenge_ttl_secs: setting(get, "CHALLENGE_TTL_SECS", 150)?
+                .clamp(MIN_CHALLENGE_TTL_SECS, MAX_CHALLENGE_TTL_SECS),
             pow_bits_create,
             pow_bits_create_max,
             pow_bits_view,
@@ -512,8 +518,17 @@ struct ChallengeEntry {
     challenge_bytes: Vec<u8>,
     spec: PowSpec,
     expires_at: u64,
-    /// Later than `expires_at`: a request that arrived in time may still be uploading.
-    keep_until: u64,
+    /// See `is_needed`.
+    body_grace_secs: u64,
+}
+
+impl ChallengeEntry {
+    /// A request that arrived before expiry may still be uploading, under the deadline of the
+    /// settings the challenge was issued with or of newer ones.
+    fn is_needed(&self, config: &AppConfig, now: u64) -> bool {
+        let grace = self.body_grace_secs.max(self.scope.body_grace_secs(config));
+        self.expires_at.saturating_add(grace) > now
+    }
 }
 
 /// Stored ciphertext. Overwritten with zeros when it leaves the store (read, expiry,
@@ -562,7 +577,7 @@ struct NoteStore {
 }
 
 /// How much a client stored lately. Not linked to its notes: it fades at a steady rate, for a
-/// few short notes within seconds and for the most that is counted within a day.
+/// few short notes within seconds and for the most that is counted, half the store, within a day.
 struct StoredShare {
     bytes: usize,
     counted_at: u64,
@@ -570,13 +585,15 @@ struct StoredShare {
 
 impl StoredShare {
     fn fade_per_sec(store_limit: usize) -> usize {
-        (store_limit / 2 / NOTE_TTLS[NOTE_TTLS.len() - 1] as usize).max(1)
+        // An hour less than a day, so the regular cleanup has removed it by then as well.
+        (store_limit / 2).div_ceil(23 * 3600).max(1)
     }
 
     fn left(&self, store_limit: usize, now: u64) -> usize {
         let faded = (now.saturating_sub(self.counted_at) as usize)
             .saturating_mul(Self::fade_per_sec(store_limit));
-        self.bytes.saturating_sub(faded)
+        // The limit may have been lowered since.
+        self.bytes.min(store_limit / 2).saturating_sub(faded)
     }
 }
 
@@ -604,14 +621,14 @@ impl NoteStore {
         let share = limit / STORE_PER_CLIENT_DIVISOR;
         if used + cost > limit / 2 && held > 0 && held + cost > share {
             let excess = held - share.saturating_sub(cost);
-            return Err((excess / StoredShare::fade_per_sec(limit)).max(1) as u64);
+            return Err(excess.div_ceil(StoredShare::fade_per_sec(limit)).max(1) as u64);
         }
         if self.clients.len() < config.max_tracking_entries || self.clients.contains_key(client_key)
         {
             self.clients.insert(
                 client_key.to_owned(),
                 StoredShare {
-                    bytes: (held + cost).min(limit / 2),
+                    bytes: held + cost,
                     counted_at: now,
                 },
             );
@@ -730,7 +747,8 @@ impl AppState {
     async fn cleanup_expired(&self, now: u64) {
         {
             let mut challenges = self.inner.challenges.lock().await;
-            challenges.retain(|_, c| c.keep_until > now);
+            let config = self.active_config();
+            challenges.retain(|_, c| c.is_needed(&config, now));
         }
 
         {
@@ -800,18 +818,32 @@ struct UploadSlot {
 }
 
 impl UploadSlot {
-    fn acquire(state: &AppState, client_key: &str) -> Option<Self> {
+    fn acquire(state: &AppState, client_key: &str) -> Result<Self, ApiError> {
+        let requests = state.config().max_concurrent_api_requests;
         let limit = match state.config().rate_limits.create_per_minute {
             0 => usize::MAX, // the operator cannot tell clients apart
-            _ => (state.config().max_concurrent_api_requests / UPLOADS_PER_CLIENT_DIVISOR).max(1),
+            _ => (requests / UPLOADS_PER_CLIENT_DIVISOR).max(1),
         };
         let mut uploads = state.inner.uploads.lock().unwrap();
-        let open = uploads.entry(client_key.to_owned()).or_default();
-        if *open >= limit {
-            return None;
+        if uploads.get(client_key).is_some_and(|open| *open >= limit) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many unfinished uploads",
+            )
+            .with_retry_after(5));
         }
-        *open += 1;
-        Some(Self {
+        let all: usize = uploads.values().sum();
+        if all >= (requests - requests / RESERVED_FROM_UPLOADS_DIVISOR).max(1) {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_busy",
+                "too many unfinished uploads",
+            )
+            .with_retry_after(5));
+        }
+        *uploads.entry(client_key.to_owned()).or_default() += 1;
+        Ok(Self {
             state: state.clone(),
             client_key: client_key.to_owned(),
         })
@@ -866,9 +898,12 @@ fn deliver(body: Bytes, delivery: Arc<Delivery>, deadline: Duration) -> Body {
                     .await
                     .is_err()
                 {
-                    break; // the connection is gone
+                    return; // the connection is gone
                 }
             }
+            // `Channel` can miss a frame queued while its sender goes away. This one is accepted
+            // only once the last piece was taken, and it is the only one that can get lost.
+            let _ = sender.send_data(Bytes::new()).await;
         })
         .await;
         drop(body);
@@ -1137,6 +1172,14 @@ impl PowScope {
             Self::View => "view",
         }
     }
+
+    /// How long a request body may take to arrive after its headers.
+    fn body_grace_secs(self, config: &AppConfig) -> u64 {
+        match self {
+            Self::Create => config.request_timeout().as_secs(),
+            Self::View => BASE_REQUEST_TIMEOUT_SECS,
+        }
+    }
 }
 
 async fn sign_response_middleware(
@@ -1204,14 +1247,9 @@ async fn sign_response_middleware(
     // read first, so requests that never finish cannot occupy the permits of other clients.
     let is_create = parts.method == Method::POST && parts.uri.path() == "/api/v1/notes";
     let (body_limit, body_deadline, upload) = if is_create {
-        let Some(slot) = UploadSlot::acquire(&state, &client.key) else {
-            return ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "too many unfinished uploads",
-            )
-            .with_retry_after(5)
-            .into_response();
+        let slot = match UploadSlot::acquire(&state, &client.key) {
+            Ok(slot) => slot,
+            Err(refused) => return refused.into_response(),
         };
         let Ok(permit) = state.inner.api_permits.try_acquire() else {
             return server_busy();
@@ -1461,15 +1499,10 @@ async fn init_handler(
         }
         PowScope::View => 0,
     };
-    // An upload may take the whole request deadline after its headers arrived.
-    let body_grace_secs = match scope {
-        PowScope::Create => config.request_timeout().as_secs(),
-        PowScope::View => BASE_REQUEST_TIMEOUT_SECS,
-    };
     let (challenge, spec, expires_at) = {
         let mut challenges = state.inner.challenges.lock().await;
         if challenges.len() >= state.config().max_active_challenges {
-            challenges.retain(|_, c| c.keep_until > now);
+            challenges.retain(|_, c| c.is_needed(&config, now));
         }
 
         if challenges.len() >= state.config().max_active_challenges {
@@ -1509,7 +1542,7 @@ async fn init_handler(
                 challenge_bytes,
                 spec,
                 expires_at,
-                keep_until: expires_at.saturating_add(body_grace_secs),
+                body_grace_secs: scope.body_grace_secs(&config),
             },
         );
 
@@ -1712,6 +1745,13 @@ async fn view_note_handler(
         "challenge must be 24 bytes base64url",
     )?;
 
+    let view_token_bytes = decode_b64url_exact(
+        &payload.view_token,
+        NOTE_KEY_BYTES,
+        "invalid_view_token",
+        "view_token must be 32 bytes base64url",
+    )?;
+
     ensure_not_banned(&state, client_key, now).await?;
     enforce_rate_limit(&state, client_key, Endpoint::View, now).await?;
 
@@ -1734,12 +1774,6 @@ async fn view_note_handler(
         ));
     }
 
-    let view_token_bytes = decode_b64url_exact(
-        &payload.view_token,
-        NOTE_KEY_BYTES,
-        "invalid_view_token",
-        "view_token must be 32 bytes base64url",
-    )?;
     let provided_view_token_hash = sha256_bytes(&view_token_bytes);
 
     let (mut note, delivery) = {
@@ -2272,10 +2306,12 @@ fn client_ip(trusted: &[Network], peer: IpAddr, headers: &HeaderMap) -> IpAddr {
             break;
         }
         // Bytes, not text: an unreadable claim further left must not hide the proxy's own entry.
-        let Some(next) = std::str::from_utf8(hop)
-            .ok()
-            .and_then(|hop| hop.trim().parse::<IpAddr>().ok())
-        else {
+        // Some proxies add the port of the connection.
+        let Some(next) = std::str::from_utf8(hop).ok().and_then(|hop| {
+            let hop = hop.trim();
+            let with_port = || hop.parse::<SocketAddr>().map(|address| address.ip());
+            hop.parse::<IpAddr>().or_else(|_| with_port()).ok()
+        }) else {
             break;
         };
         ip = next.to_canonical();
@@ -2436,6 +2472,13 @@ mod tests {
             ip(&networks, "10.0.0.1", &["\u{e9}, 198.51.100.7"]),
             "198.51.100.7"
         );
+        for with_port in ["198.51.100.7:51234", "[2001:db8::9]:443"] {
+            let address: SocketAddr = with_port.parse().unwrap();
+            assert_eq!(
+                ip(&networks, "10.0.0.1", &[with_port]),
+                address.ip().to_string()
+            );
+        }
         assert_eq!(ip(&networks, "10.0.0.1", &["10.0.0.2"]), "10.0.0.2");
         assert_eq!(ip(&networks, "10.0.0.1", &[]), "10.0.0.1");
         assert_eq!(
@@ -2783,6 +2826,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_uploads_of_many_clients_leave_the_api_open_to_readers() {
+        let mut config = test_config();
+        config.max_concurrent_api_requests = 8;
+        let app = build_router(AppState::new(config));
+        let open: Vec<_> = (1..=8)
+            .map(|n| stalled_request(&app, "/api/v1/notes", &format!("203.0.113.{}", 100 + n)))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (challenge, spec) = init_once(&app, "view").await;
+        let nid = "A".repeat(GENERATED_NID_B64_LEN);
+        let nonce = solve_pow_for_view(&challenge, spec, &nid);
+        let (status, _, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/notes/{nid}/view"),
+            Some(json!({
+                "challenge": challenge, "nonce": nonce, "view_token": test_view_token()
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "the read was handled");
+        let (status, headers, body) =
+            send_json(&app, Method::POST, "/api/v1/notes", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "server_busy");
+        assert!(headers.contains_key(header::RETRY_AFTER));
+        open.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_view_token_leaves_the_challenge_unused() {
+        let app = build_router(AppState::new(test_config()));
+        let blob = fake_aes_blob(b"second try");
+        let (_, body) = create_test_note(&app, &blob).await;
+        let nid = body["nid"].as_str().unwrap();
+        let (challenge, spec) = init_once(&app, "view").await;
+        let nonce = solve_pow_for_view(&challenge, spec, nid);
+        for (token, expected) in [
+            ("short".to_owned(), StatusCode::BAD_REQUEST),
+            (test_view_token(), StatusCode::OK),
+        ] {
+            let (status, _, body) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/v1/notes/{nid}/view"),
+                Some(json!({ "challenge": challenge, "nonce": nonce, "view_token": token })),
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_requests_get_the_documented_error_envelope() {
         let app = build_router(AppState::new(test_config()));
         let nid = "A".repeat(GENERATED_NID_B64_LEN);
@@ -2912,6 +3009,43 @@ mod tests {
         );
     }
 
+    /// The body reports its end as soon as the sender is gone, even with a piece still queued.
+    #[tokio::test]
+    async fn the_sender_of_a_note_stays_until_its_last_piece_was_taken() {
+        let state = AppState::new(test_config());
+        let used = || state.inner.delivering_bytes.load(Ordering::Relaxed);
+        let body = Bytes::from_static(b"one piece");
+        let delivery = Arc::new(Delivery::new(&state, body.len()));
+        let mut reading = deliver(body, delivery, Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(used() > 0, "nobody has taken the piece yet");
+        let piece = reading.frame().await.unwrap().unwrap();
+        assert_eq!(piece.into_data().unwrap(), "one piece");
+        assert!(reading.collect().await.unwrap().to_bytes().is_empty());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(used(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_challenge_outlives_a_reload_that_allows_slower_uploads() {
+        let state = AppState::new(test_config());
+        let app = build_router(state.clone());
+        init_once(&app, "create").await;
+        init_once(&app, "view").await;
+        let expired = now_ts() + state.config().challenge_ttl_secs;
+        let kept = async || state.inner.challenges.lock().await.len();
+        state.cleanup_expired(expired + 5).await;
+        assert_eq!(kept().await, 2);
+        let mut config = test_config();
+        config.max_file_bytes = 5000;
+        *state.inner.active_config.write().unwrap() = Arc::new(config);
+        state.cleanup_expired(expired + 60).await;
+        assert_eq!(kept().await, 1, "only an upload may take longer now");
+        *state.inner.active_config.write().unwrap() = Arc::new(test_config());
+        state.cleanup_expired(expired + 60).await;
+        assert_eq!(kept().await, 0);
+    }
+
     #[tokio::test]
     async fn a_challenge_is_judged_by_the_arrival_of_the_request_not_the_end_of_its_upload() {
         let mut config = test_config();
@@ -2979,7 +3113,7 @@ mod tests {
                 t_cost: 2,
             },
             expires_at: u64::MAX,
-            keep_until: u64::MAX,
+            body_grace_secs: 0,
         };
         let verification = verify_pow(&state, &entry, vec![0; POW_NONCE_BYTES], [0; 32]);
         assert!(
@@ -3035,6 +3169,24 @@ mod tests {
                 blob_bytes > 100
                     || notes.clients["other"].left(config.max_note_storage_bytes, now + 5) == 0
             );
+        }
+    }
+
+    #[test]
+    fn a_stored_share_is_forgotten_within_a_day_whatever_the_limit_becomes() {
+        let day = 24 * 3600;
+        for (counted_under, limit) in [
+            (64 << 20, 64 << 20),
+            (300_000, 300_000),
+            (64 << 20, 1 << 20),
+            (1 << 20, 64 << 20),
+        ] {
+            let share = StoredShare {
+                bytes: counted_under / 2,
+                counted_at: 1000,
+            };
+            assert!(share.left(limit, 1000 + 60) > 0);
+            assert_eq!(share.left(limit, 1000 + day - 60), 0, "{limit}");
         }
     }
 
@@ -4282,6 +4434,13 @@ mod tests {
             5000
         );
         assert_eq!(config("MAX_FILE_BYTES", "").unwrap().max_file_bytes, 0);
+        for (value, lifetime) in [("5", 30), ("150", 150), ("604800", 86_400)] {
+            let config = config("CHALLENGE_TTL_SECS", value).unwrap();
+            assert_eq!(
+                config.challenge_ttl_secs, lifetime,
+                "clients cannot use {value}"
+            );
+        }
         assert_eq!(config("POW_BITS", "5").unwrap().pow_bits_create, 5);
         assert!(!config("PUBLISH_PASSPORT", "off").unwrap().publish_passport);
         assert_eq!(
