@@ -6,6 +6,7 @@ use std::{
     mem::size_of,
     net::{IpAddr, SocketAddr},
     path::Path as FsPath,
+    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -135,84 +136,84 @@ pub struct AppConfig {
     pub max_tracking_entries: usize,
     pub pow_fail_window_secs: u64,
     pub ban_short_secs: u64,
-    pub ban_medium_secs: u64,
-    pub ban_long_secs: u64,
     pub cleanup_interval_secs: u64,
     pub rate_limits: RateLimits,
 }
 
 impl AppConfig {
-    pub fn from_env() -> Self {
+    /// Reads the environment. A value that cannot be honoured is an error, not a default: a
+    /// typo in a limit must not start a server that runs without it.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(|name| env::var_os(name).map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        check_pow_env(&get)?;
+        let get = &get;
         // Difficulty counts Argon2id evaluations (a 4 MiB evaluation takes ~15 ms in a desktop
         // browser, ~60 ms on a phone-class CPU), so the defaults are a few bits; see
         // docs/pow-spec.md for the calibration.
-        let pow_bits_create = env::var("POW_BITS_CREATE")
-            .ok()
-            .or_else(|| env::var("POW_BITS").ok())
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(4)
-            .clamp(1, MAX_POW_BITS);
-        let pow_bits_create_max = env::var("POW_BITS_CREATE_MAX")
-            .ok()
-            .or_else(|| env::var("POW_BITS_MAX").ok())
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(7)
-            .clamp(pow_bits_create, MAX_POW_BITS);
-        let pow_bits_view = parse_env_u8("POW_BITS_VIEW", 3).clamp(1, MAX_POW_BITS);
+        let pow_bits_create =
+            setting(get, "POW_BITS_CREATE", setting(get, "POW_BITS", 4)?)?.clamp(1, MAX_POW_BITS);
+        let pow_bits_create_max =
+            setting(get, "POW_BITS_CREATE_MAX", setting(get, "POW_BITS_MAX", 7)?)?
+                .clamp(pow_bits_create, MAX_POW_BITS);
+        let pow_bits_view = setting(get, "POW_BITS_VIEW", 3)?.clamp(1, MAX_POW_BITS);
         let pow_bits_view_max =
-            parse_env_u8("POW_BITS_VIEW_MAX", 5).clamp(pow_bits_view, MAX_POW_BITS);
+            setting(get, "POW_BITS_VIEW_MAX", 5)?.clamp(pow_bits_view, MAX_POW_BITS);
         let default_verify_concurrency = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2);
 
-        Self {
+        Ok(Self {
             server_salt: random_bytes(32),
-            challenge_ttl_secs: parse_env_u64("CHALLENGE_TTL_SECS", 150),
+            challenge_ttl_secs: setting(get, "CHALLENGE_TTL_SECS", 150)?,
             pow_bits_create,
             pow_bits_create_max,
             pow_bits_view,
             pow_bits_view_max,
-            pow_rounds_create: parse_env_u8("POW_ROUNDS_CREATE", 4).clamp(1, MAX_POW_ROUNDS),
-            pow_rounds_view: parse_env_u8("POW_ROUNDS_VIEW", 2).clamp(1, MAX_POW_ROUNDS),
-            pow_argon2_m_kib: parse_env_u32("POW_ARGON2_M_KIB", 4096)
+            pow_rounds_create: setting(get, "POW_ROUNDS_CREATE", 4)?.clamp(1, MAX_POW_ROUNDS),
+            pow_rounds_view: setting(get, "POW_ROUNDS_VIEW", 2)?.clamp(1, MAX_POW_ROUNDS),
+            pow_argon2_m_kib: setting(get, "POW_ARGON2_M_KIB", 4096)?
                 .clamp(POW_ARGON2_M_KIB_MIN, POW_ARGON2_M_KIB_MAX),
-            pow_argon2_t: parse_env_u32("POW_ARGON2_T", 1).clamp(1, POW_ARGON2_T_MAX),
-            pow_verify_concurrency: parse_env_usize(
+            pow_argon2_t: setting(get, "POW_ARGON2_T", 1)?.clamp(1, POW_ARGON2_T_MAX),
+            pow_verify_concurrency: setting(
+                get,
                 "POW_VERIFY_CONCURRENCY",
                 default_verify_concurrency,
-            )
+            )?
             .clamp(1, POW_VERIFY_CONCURRENCY_MAX),
-            publish_passport: parse_env_bool("PUBLISH_PASSPORT", true),
-            max_plaintext_bytes: parse_env_usize("MAX_PLAINTEXT_BYTES", MAX_PLAINTEXT_BYTES)
+            publish_passport: switch(get, "PUBLISH_PASSPORT", true)?,
+            max_plaintext_bytes: setting(get, "MAX_PLAINTEXT_BYTES", MAX_PLAINTEXT_BYTES)?
                 .clamp(1, MAX_PLAINTEXT_BYTES),
-            max_blob_bytes: parse_env_usize("MAX_BLOB_BYTES", MAX_SUPPORTED_BLOB_BYTES)
+            max_blob_bytes: setting(get, "MAX_BLOB_BYTES", MAX_SUPPORTED_BLOB_BYTES)?
                 .clamp(MIN_SUPPORTED_BLOB_BYTES, MAX_SUPPORTED_BLOB_BYTES),
-            max_file_bytes: parse_env_usize("MAX_FILE_BYTES", 0).min(MAX_FILE_BYTES_LIMIT),
-            upload_timeout_secs: parse_env_u64("UPLOAD_TIMEOUT_SECS", DEFAULT_UPLOAD_TIMEOUT_SECS)
+            max_file_bytes: setting(get, "MAX_FILE_BYTES", 0)?.min(MAX_FILE_BYTES_LIMIT),
+            upload_timeout_secs: setting(get, "UPLOAD_TIMEOUT_SECS", DEFAULT_UPLOAD_TIMEOUT_SECS)?
                 .clamp(BASE_REQUEST_TIMEOUT_SECS, UPLOAD_TIMEOUT_SECS_MAX),
-            max_active_challenges: parse_env_usize(
+            max_active_challenges: setting(
+                get,
                 "MAX_ACTIVE_CHALLENGES",
                 DEFAULT_MAX_ACTIVE_CHALLENGES,
-            ),
-            max_notes: parse_env_usize("MAX_NOTES", DEFAULT_MAX_NOTES),
-            max_note_storage_bytes: parse_env_usize("MAX_NOTE_STORAGE_BYTES", 64 * 1024 * 1024),
-            max_concurrent_api_requests: parse_env_usize("MAX_CONCURRENT_API_REQUESTS", 64)
+            )?,
+            max_notes: setting(get, "MAX_NOTES", DEFAULT_MAX_NOTES)?,
+            max_note_storage_bytes: setting(get, "MAX_NOTE_STORAGE_BYTES", 64 * 1024 * 1024)?,
+            max_concurrent_api_requests: setting(get, "MAX_CONCURRENT_API_REQUESTS", 64)?
                 .clamp(1, 1024),
-            max_tracking_entries: parse_env_usize(
+            max_tracking_entries: setting(
+                get,
                 "MAX_TRACKING_ENTRIES",
                 DEFAULT_MAX_TRACKING_ENTRIES,
-            ),
-            pow_fail_window_secs: parse_env_u64("POW_FAIL_WINDOW_SECS", 600),
-            ban_short_secs: parse_env_u64("BAN_SHORT_SECS", 300),
-            ban_medium_secs: parse_env_u64("BAN_MEDIUM_SECS", 1800),
-            ban_long_secs: parse_env_u64("BAN_LONG_SECS", 12 * 3600),
-            cleanup_interval_secs: parse_env_u64("CLEANUP_INTERVAL_SECS", 30),
+            )?,
+            pow_fail_window_secs: setting(get, "POW_FAIL_WINDOW_SECS", 600)?,
+            ban_short_secs: setting(get, "BAN_SHORT_SECS", 300)?,
+            cleanup_interval_secs: setting(get, "CLEANUP_INTERVAL_SECS", 30)?,
             rate_limits: RateLimits {
-                init_per_minute: parse_env_u32("RATE_INIT_PER_MIN", 30),
-                create_per_minute: parse_env_u32("RATE_CREATE_PER_MIN", 30),
-                view_per_minute: parse_env_u32("RATE_VIEW_PER_MIN", 60),
+                init_per_minute: setting(get, "RATE_INIT_PER_MIN", 30)?,
+                create_per_minute: setting(get, "RATE_CREATE_PER_MIN", 30)?,
+                view_per_minute: setting(get, "RATE_VIEW_PER_MIN", 60)?,
             },
-        }
+        })
     }
 
     /// Largest plaintext (inside the AES-GCM blob) a note may carry. With file uploads enabled
@@ -331,10 +332,6 @@ impl ConfigOverrides {
 /// Rejects proof-of-work settings this build cannot honour instead of silently clamping them:
 /// the SHA-256 scheme is gone (no fallback), and SHA-256 sized difficulties such as 17 bits
 /// would mean 2^17 Argon2id evaluations, i.e. hours per note in a browser.
-pub fn validate_pow_env() -> Result<(), String> {
-    check_pow_env(|name| env::var(name).ok())
-}
-
 fn check_pow_env(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     if let Some(alg) = get("POW_ALG") {
         let alg = alg.trim();
@@ -365,42 +362,32 @@ fn b64url_no_pad_len(raw_bytes: usize) -> usize {
     raw_bytes.saturating_mul(4).div_ceil(3)
 }
 
-fn parse_env_u8(name: &str, default: u8) -> u8 {
-    env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(default)
+/// An unset or empty variable means the default; anything else has to parse.
+fn setting<T: FromStr>(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: T,
+) -> Result<T, String> {
+    let value = get(name).unwrap_or_default();
+    match value.trim() {
+        "" => Ok(default),
+        value => value
+            .parse()
+            .map_err(|_| format!("{name}={value} is not a valid whole number")),
+    }
 }
 
-fn parse_env_u32(name: &str, default: u32) -> u32 {
-    env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(default)
-}
-
-fn parse_env_u64(name: &str, default: u64) -> u64 {
-    env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
-fn parse_env_usize(name: &str, default: usize) -> usize {
-    env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(default)
-}
-
-fn parse_env_bool(name: &str, default: bool) -> bool {
-    match env::var(name) {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => default,
-        },
-        Err(_) => default,
+fn switch(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: bool,
+) -> Result<bool, String> {
+    let value = get(name).unwrap_or_default();
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        value => Err(format!("{name}={value} is neither on (1) nor off (0)")),
     }
 }
 
@@ -2022,18 +2009,10 @@ async fn register_pow_failure(state: &AppState, client_key: &str, now: u64) {
 
     entry.fail_count = entry.fail_count.saturating_add(1);
 
-    let ban_secs = if entry.fail_count >= 10 {
-        state.config().ban_long_secs
-    } else if entry.fail_count >= 6 {
-        state.config().ban_medium_secs
-    } else if entry.fail_count >= 3 {
-        state.config().ban_short_secs
-    } else {
-        0
-    };
-
-    if ban_secs > 0 {
-        entry.banned_until = now.saturating_add(ban_secs);
+    // Kept short: any web page can make its visitor's browser send wrong proofs, and several
+    // people may share the address.
+    if entry.fail_count >= 3 {
+        entry.banned_until = now.saturating_add(state.config().ban_short_secs);
     }
 }
 
@@ -2089,8 +2068,6 @@ mod tests {
             max_tracking_entries: DEFAULT_MAX_TRACKING_ENTRIES,
             pow_fail_window_secs: 600,
             ban_short_secs: 300,
-            ban_medium_secs: 1800,
-            ban_long_secs: 3600,
             cleanup_interval_secs: 30,
             rate_limits: RateLimits {
                 init_per_minute: 100,
@@ -2902,7 +2879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_pow_leads_to_progressive_ban_with_retry_after() {
+    async fn wrong_pow_leads_to_a_short_ban_with_retry_after() {
         let mut cfg = test_config();
         cfg.ban_short_secs = 600;
         let state = AppState::new(cfg);
@@ -2949,6 +2926,19 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body["error"]["code"], Value::String("banned".to_owned()));
         assert!(headers.get(header::RETRY_AFTER).is_some());
+    }
+
+    #[tokio::test]
+    async fn parallel_failures_do_not_extend_the_ban() {
+        let state = AppState::new(test_config());
+        for _ in 0..20 {
+            register_pow_failure(&state, "client", 1_000).await;
+        }
+        let abuse = state.inner.abuse.lock().await;
+        assert_eq!(
+            abuse["client"].banned_until,
+            1_000 + state.config().ban_short_secs
+        );
     }
 
     #[tokio::test]
@@ -3475,8 +3465,33 @@ mod tests {
             let err = check_pow_env(env(pairs)).unwrap_err();
             assert!(err.starts_with(name), "{err}");
         }
-        // Unparseable values keep their previous meaning (fall back to the default).
-        assert!(check_pow_env(env(&[("POW_BITS", "lots")])).is_ok());
+    }
+
+    #[test]
+    fn settings_that_do_not_parse_are_refused_instead_of_replaced_by_defaults() {
+        let config = |name: &'static str, value: &'static str| {
+            AppConfig::from_vars(move |asked| (asked == name).then(|| value.to_owned()))
+        };
+        for (name, value) in [
+            ("MAX_FILE_BYTES", "5MB"),
+            ("RATE_CREATE_PER_MIN", "ten"),
+            ("RATE_INIT_PER_MIN", "-1"),
+            ("POW_BITS", "lots"),
+            ("POW_BITS_MAX", "lots"),
+            ("PUBLISH_PASSPORT", "maybe"),
+        ] {
+            let error = config(name, value).unwrap_err();
+            assert!(error.starts_with(name), "{error}");
+        }
+        assert_eq!(
+            config("MAX_FILE_BYTES", " 5000 ").unwrap().max_file_bytes,
+            5000
+        );
+        assert_eq!(config("MAX_FILE_BYTES", "").unwrap().max_file_bytes, 0);
+        assert_eq!(config("POW_BITS", "5").unwrap().pow_bits_create, 5);
+        assert!(!config("PUBLISH_PASSPORT", "off").unwrap().publish_passport);
+        let defaults = AppConfig::from_vars(|_| None).unwrap();
+        assert_eq!(defaults.rate_limits.create_per_minute, 30);
     }
 
     #[tokio::test]

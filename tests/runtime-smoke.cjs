@@ -8,7 +8,7 @@ const net = require('node:net');
 const tls = require('node:tls');
 const { once } = require('node:events');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
-const { mkdtempSync, readFileSync, writeFileSync, renameSync, rmSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { resolve, join } = require('node:path');
 const { createHash, randomBytes, createPublicKey, verify, webcrypto } = require('node:crypto');
@@ -82,16 +82,24 @@ async function main() {
     const binaryArg = process.argv.indexOf('--binary');
     const binary = resolve(binaryArg === -1 ? 'target/release/secure_notes' : process.argv[binaryArg + 1]);
 
-    // There is no fallback scheme: legacy settings stop the server instead of being clamped.
-    for (const [name, value, message] of [['POW_ALG', 'sha256', /POW_ALG=sha256 is not supported/],
-      ['POW_BITS_CREATE', '17', /POW_BITS_CREATE=17 exceeds 12/]]) {
-      const refused = spawnSync(binary, [], { cwd: resolve('.'), encoding: 'utf8', timeout: 20000,
-        env: { ...process.env, [name]: value, HTTP_BIND_ADDR: '127.0.0.1:0', HTTPS_BIND_ADDR: '127.0.0.1:0',
-          TLS_CERT_PATH: initial.cert, TLS_KEY_PATH: initial.key, RUST_LOG: 'secure_notes=info' } });
-      assert.notEqual(refused.status, 0, `${name}=${value} must stop the server`);
-      assert.match(refused.stdout + refused.stderr, message);
+    // Settings that cannot be honoured stop the server instead of being clamped or dropped.
+    function refuses(message, settings, cwd = resolve('.')) {
+      const refused = spawnSync(binary, [], { cwd, encoding: 'utf8', timeout: 5000,
+        env: { ...process.env, HTTP_BIND_ADDR: '127.0.0.1:0', HTTPS_BIND_ADDR: '127.0.0.1:0',
+          TLS_CERT_PATH: initial.cert, TLS_KEY_PATH: initial.key, RUST_LOG: 'secure_notes=info', ...settings } });
+      const output = refused.stdout + refused.stderr;
+      assert.ok(refused.status > 0, `must stop the server: ${message}`);
+      assert.match(output, message);
+      return output;
     }
-    console.log('PASS: legacy SHA-256 proof-of-work settings are refused at startup');
+    refuses(/POW_ALG=sha256 is not supported/, { POW_ALG: 'sha256' });
+    refuses(/POW_BITS_CREATE=17 exceeds 12/, { POW_BITS_CREATE: '17' });
+    refuses(/MAX_FILE_BYTES=5MB is not a valid/, { MAX_FILE_BYTES: '5MB' });
+    const brokenEnv = join(directory, 'broken-env');
+    mkdirSync(brokenEnv);
+    writeFileSync(join(brokenEnv, '.env'), 'MAX_NOTES=10\nSIGNING_KEY test-only-placeholder\n');
+    assert.doesNotMatch(refuses(/\.env contains a line that does not parse/, {}, brokenEnv), /placeholder/);
+    console.log('PASS: legacy, malformed and half-read settings are refused at startup');
 
     child = spawn(binary, [], { cwd: resolve('.'), env: { ...process.env,
       HTTP_BIND_ADDR: `127.0.0.1:${httpPort}`, HTTPS_BIND_ADDR: `127.0.0.1:${httpsPort}`,
@@ -408,18 +416,19 @@ async function main() {
       console.log('PASS: live PoW and size reload preserves issued challenges, signed large notes and burn-on-read');
     }
 
-    const partial = tls.connect({ host: '127.0.0.1', port: httpsPort, ca });
-    await once(partial, 'secureConnect');
-    const began = Date.now();
-    partial.write('GET /info HTTP/1.1\r\nHost: localhost\r\n');
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { partial.destroy(); reject(new Error('incomplete headers stayed open')); }, 12500);
-      partial.on('data', () => {});
-      partial.on('error', () => {});
-      partial.on('close', () => { clearTimeout(timer); resolve(); });
-    });
-    assert.ok(Date.now() - began <= 12500);
-    console.log('PASS: actual incomplete HTTP headers are closed within deadline');
+    await Promise.all([['incomplete headers', httpsPort, 'GET /info HTTP/1.1\r\nHost: localhost\r\n'],
+      ['a silent TLS connection', httpsPort, ''], ['a silent HTTP connection', httpPort, '']].map(async ([name, port, bytes]) => {
+      const socket = port === httpPort ? net.connect(port, '127.0.0.1') : tls.connect({ host: '127.0.0.1', port, ca });
+      await once(socket, port === httpPort ? 'connect' : 'secureConnect');
+      socket.write(bytes);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { socket.destroy(); reject(new Error(name + ' stayed open')); }, 12500);
+        socket.on('data', () => {});
+        socket.on('error', () => {});
+        socket.on('close', () => { clearTimeout(timer); resolve(); });
+      });
+    }));
+    console.log('PASS: incomplete headers and silent connections are closed within the deadline');
   } finally {
     if (child && child.exitCode === null) {
       child.kill('SIGTERM');

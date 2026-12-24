@@ -187,17 +187,19 @@ Notes hold no state outside the process — there is no data volume to mount. Re
 
 To let the server pin its memory so note ciphertext can never reach swap, give the container an unlimited memlock limit: `docker run --ulimit memlock=-1:-1 …`. The entrypoint drops `CAP_IPC_LOCK`, so the rlimit is the only way `mlockall` can succeed; without it the server runs unlocked and says so in `/info` (`memory_locked: false`). Pinned memory cannot be swapped, so size the container memory limit for the note store plus request buffers (see `MAX_FILE_BYTES`).
 
-For an explicitly nonroot container, mount certificate/key files readable by that user and select high listener ports. In that mode the entrypoint uses the supplied files directly; update them and send SIGHUP to the server after renewal.
+For an explicitly nonroot container, mount certificate/key files readable by that user and select high listener ports. In that mode the entrypoint uses the supplied files directly; update them and send SIGHUP to the server after renewal. If the published HTTPS port differs from the listener port, as with `-p 443:8443`, name it in `PUBLIC_HOST=example.com:443` so that redirects lead to the public port.
 
 ## Environment variables
 
 The defaults support startup when the default TLS files exist. Production should set `PUBLIC_HOST`, a stable private `SIGNING_KEY`, and the instance's certificate paths or Docker ACME settings.
 
+Unset and empty variables use the default. The server refuses to start with a value it cannot parse, such as `MAX_FILE_BYTES=5MB`, and with a `.env` file that contains a malformed line. A `.env` it may not read is skipped with a warning, because a service manager may have loaded it already.
+
 | Variable | Default | Description |
 |---|---|---|
 | `HTTP_BIND_ADDR` | `0.0.0.0:80` | HTTP redirect listener |
 | `HTTPS_BIND_ADDR` | `0.0.0.0:443` | HTTPS listener (`BIND_ADDR` is a legacy alias) |
-| `PUBLIC_HOST` | (from `Host` header) | Hostname used in HTTP→HTTPS redirects; inferred from the request `Host` header if not set |
+| `PUBLIC_HOST` | (from `Host` header) | Hostname used in HTTP→HTTPS redirects, with the public HTTPS port if it differs from the listener's (`example.com:443`); inferred from the request `Host` header if not set |
 | `TLS_CERT_PATH` | `/etc/letsencrypt/live/localhost/fullchain.pem` | TLS certificate chain |
 | `TLS_KEY_PATH` | `/etc/letsencrypt/live/localhost/privkey.pem` | TLS private key |
 | `RUNTIME_CONFIG_PATH` | (unset) | Optional JSON settings file read at startup and on Unix `SIGHUP` |
@@ -222,14 +224,12 @@ The defaults support startup when the default TLS files exist. Production should
 | `MAX_TRACKING_ENTRIES` | `100000` | Maximum entries in each anti-abuse tracking map |
 | `MAX_CONCURRENT_API_REQUESTS` | `64` | API requests processed concurrently, clamped to 1–1024; excess requests receive 503 |
 | `POW_FAIL_WINDOW_SECS` | `600` | Window for counting PoW failures per IP |
-| `BAN_SHORT_SECS` | `300` | Short ban (3+ failures) |
-| `BAN_MEDIUM_SECS` | `1800` | Medium ban (6+ failures) |
-| `BAN_LONG_SECS` | `43200` | Long ban (10+ failures) |
+| `BAN_SHORT_SECS` | `300` | Ban after 3 failures within the window; each further failure within it bans again |
 | `SIGNING_KEY` | (random at startup) | Base64url-encoded 32-byte Ed25519 signing key seed. Set this to keep the public key stable across restarts so pinned clients don't need to re-trust after a redeploy |
 | `CLEANUP_INTERVAL_SECS` | `30` | Expired entry cleanup interval |
-| `RATE_INIT_PER_MIN` | `30` | `/api/v1/init` rate limit per IP |
-| `RATE_CREATE_PER_MIN` | `30` | Note creation rate limit per IP |
-| `RATE_VIEW_PER_MIN` | `60` | Note reading rate limit per IP |
+| `RATE_INIT_PER_MIN` | `30` | `/api/v1/init` rate limit per IP; `0` switches it off |
+| `RATE_CREATE_PER_MIN` | `30` | Note creation rate limit per IP; `0` switches it off |
+| `RATE_VIEW_PER_MIN` | `60` | Note reading rate limit per IP; `0` switches it off |
 
 `POW_ALG` no longer exists as a switch: the server refuses to start if it is set to anything but `argon2id`, and if any `POW_BITS*` value exceeds 12 (an old SHA-256 difficulty such as 17 would mean hours of Argon2id work per note).
 
@@ -444,7 +444,7 @@ cargo build --release --locked
 node tests/runtime-smoke.cjs --binary target/release/secure_notes
 ```
 
-The runtime smoke uses isolated temporary certificates and a test signing seed. It checks real TLS/HTTP2, Argon2id proof-of-work solved with the frontend implementation, signed API operations, burn protection, file-budget limits, the instance passport against the binary under test, live certificate reload, and the incomplete-header deadline. It requires Node.js with WebCrypto, OpenSSL, and permission to bind local test ports.
+The runtime smoke uses isolated temporary certificates and a test signing seed. It checks real TLS/HTTP2, Argon2id proof-of-work solved with the frontend implementation, signed API operations, burn protection, file-budget limits, the instance passport against the binary under test, live certificate reload, refusal of malformed settings, and the deadline for silent connections. It requires Node.js with WebCrypto, OpenSSL, and permission to bind local test ports.
 
 The frontend uses only relative paths, so `website/` can be served from a domain root or under a path such as `/notes/`; the API itself always sits at the root of its origin. A browser check covers `https://domain.test/`, `https://sub.domain.test/`, `https://domain.test/notes/` and `https://sub.domain.test/notes/`: language files, service worker scope, the app manifest, sending and opening a note, offline reload, and that no request leaves the page directory except API calls. It needs Playwright with Chromium:
 

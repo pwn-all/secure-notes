@@ -15,21 +15,28 @@ use hyper_util::{
 };
 use rand::RngExt;
 use secure_notes::{
-    AppConfig, AppState, InstancePassport, build_router, hardening, spawn_cleanup_task,
-    validate_pow_env,
+    AppConfig, AppState, InstancePassport, RamOnlyReport, build_router, hardening,
+    spawn_cleanup_task,
 };
 use tokio::signal;
 use tracing::{info, warn};
 
+/// Time a new connection has for its request headers.
+const REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Debug)]
 struct RedirectState {
     https_port: u16,
+    /// Complete redirect authority from `PUBLIC_HOST`, port included where it is needed.
     public_host: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = dotenvy::dotenv();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before any secret is loaded: no core dumps, no ptrace from peers, memory pinned when
+    // the memlock limit allows it. The outcome is published through the signed /info.
+    let hardening = hardening::harden_process();
+    // Changes the environment, so it must happen before the runtime starts its threads.
+    let dotenv = dotenvy::dotenv();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -38,9 +45,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    // Before any secret is loaded: no core dumps, no ptrace from peers, memory pinned when
-    // the memlock limit allows it. The outcome is published through the signed /info.
-    let passport = InstancePassport::collect(hardening::harden_process());
+    if let Err(error) = dotenv {
+        check_dotenv(error)?;
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(hardening))
+}
+
+/// A `.env` that is absent, or readable only by the service manager that loaded it, is fine.
+/// One that breaks off halfway would start the server with part of its settings.
+fn check_dotenv(error: dotenvy::Error) -> Result<(), Box<dyn std::error::Error>> {
+    match error {
+        dotenvy::Error::Io(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        dotenvy::Error::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            warn!(".env is not readable; using only the process environment");
+            Ok(())
+        }
+        // The line may hold the signing seed, so it is not shown.
+        dotenvy::Error::LineParse(..) => Err(".env contains a line that does not parse".into()),
+        error => Err(format!("cannot load .env: {error}").into()),
+    }
+}
+
+async fn serve(hardening: RamOnlyReport) -> Result<(), Box<dyn std::error::Error>> {
+    let passport = InstancePassport::collect(hardening);
     info!(
         version = passport.version,
         binary_sha256 = passport.binary_sha256.as_deref().unwrap_or("unavailable"),
@@ -52,11 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Instance passport collected"
     );
 
-    if let Err(message) = validate_pow_env() {
-        tracing::error!("{message}");
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, message).into());
-    }
-    let config = AppConfig::from_env();
+    let config = AppConfig::from_env()?;
     let settings_path = env::var_os("RUNTIME_CONFIG_PATH").map(PathBuf::from);
     let signing_key = load_or_generate_signing_key()?;
     let state = AppState::with_passport(config, Some(signing_key), passport);
@@ -99,8 +126,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "/etc/letsencrypt/live/localhost/fullchain.pem".to_owned());
     let tls_key_path = env::var("TLS_KEY_PATH")
         .unwrap_or_else(|_| "/etc/letsencrypt/live/localhost/privkey.pem".to_owned());
+    let http_addr: SocketAddr = http_bind_addr.parse()?;
+    let https_addr: SocketAddr = https_bind_addr.parse()?;
+    let https_port = https_addr.port();
     let public_host = match env::var("PUBLIC_HOST") {
-        Ok(value) => Some(normalize_redirect_host(&value).ok_or_else(|| {
+        Ok(value) => Some(public_authority(&value, https_port).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "PUBLIC_HOST is not a valid host",
@@ -108,10 +138,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?),
         Err(_) => None,
     };
-
-    let http_addr: SocketAddr = http_bind_addr.parse()?;
-    let https_addr: SocketAddr = https_bind_addr.parse()?;
-    let https_port = https_addr.port();
     let tls_config = RustlsConfig::from_pem_file(&tls_cert_path, &tls_key_path).await?;
     #[cfg(unix)]
     let _reload_handle = spawn_reload_task(
@@ -143,11 +169,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("HTTP redirect listening on {}", http_addr);
     info!("HTTPS listening on {}", https_addr);
 
-    let mut http_listener = axum_server::bind(http_addr).handle(handle.clone());
+    let mut http_listener = axum_server::bind(http_addr)
+        .handle(handle.clone())
+        .first_request_timeout(REQUEST_HEAD_TIMEOUT);
     configure_http(http_listener.http_builder());
     let http_server = http_listener.serve(redirect_app.into_make_service());
 
-    let mut https_listener = axum_server::bind_rustls(https_addr, tls_config).handle(handle);
+    let mut https_listener = axum_server::bind_rustls(https_addr, tls_config)
+        .handle(handle)
+        .first_request_timeout(REQUEST_HEAD_TIMEOUT);
     configure_http(https_listener.http_builder());
     let https_server =
         https_listener.serve(app.into_make_service_with_connect_info::<SocketAddr>());
@@ -162,7 +192,7 @@ fn configure_http(builder: &mut HttpBuilder<TokioExecutor>) {
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(10))
+        .header_read_timeout(REQUEST_HEAD_TIMEOUT)
         .max_buf_size(32 * 1024)
         .max_headers(64);
 
@@ -236,16 +266,27 @@ async fn redirect_http_to_https(
 }
 
 fn authority_for_https(requested_host: Option<&str>, config: &RedirectState) -> Option<String> {
-    let host = if let Some(public_host) = &config.public_host {
-        public_host.clone()
-    } else {
-        normalize_redirect_host(requested_host?)?
-    };
+    if let Some(public_host) = &config.public_host {
+        return Some(public_host.clone());
+    }
+    Some(with_https_port(
+        normalize_redirect_host(requested_host?)?,
+        config.https_port,
+    ))
+}
 
-    if config.https_port == 443 {
-        Some(host)
+/// `PUBLIC_HOST` may name the public HTTPS port where it differs from the listener's.
+fn public_authority(raw: &str, https_port: u16) -> Option<String> {
+    let host = normalize_redirect_host(raw)?;
+    let port = raw.trim().parse::<Authority>().ok()?.port_u16();
+    Some(with_https_port(host, port.unwrap_or(https_port)))
+}
+
+fn with_https_port(host: String, port: u16) -> String {
+    if port == 443 {
+        host
     } else {
-        Some(format!("{host}:{}", config.https_port))
+        format!("{host}:{port}")
     }
 }
 
@@ -388,7 +429,7 @@ mod tests {
     fn public_host_overrides_untrusted_redirect_host() {
         let config = RedirectState {
             https_port: 8443,
-            public_host: Some("notes.example.com".to_owned()),
+            public_host: public_authority("notes.example.com", 8443),
         };
         assert_eq!(
             authority_for_https(Some("attacker.example"), &config),
@@ -398,6 +439,30 @@ mod tests {
             authority_for_https(None, &config),
             Some("notes.example.com:8443".to_owned())
         );
+    }
+
+    #[test]
+    fn public_host_may_name_the_public_https_port() {
+        for (raw, authority) in [
+            ("notes.example.com:443", "notes.example.com"),
+            ("notes.example.com:9443", "notes.example.com:9443"),
+            ("[::1]:443", "[::1]"),
+            ("[::1]", "[::1]:8443"),
+        ] {
+            assert_eq!(public_authority(raw, 8443).as_deref(), Some(authority));
+        }
+        assert_eq!(public_authority("notes.example.com:none", 8443), None);
+    }
+
+    #[test]
+    fn a_broken_env_file_stops_the_server_without_showing_the_line() {
+        let secret = "SIGNING_KEY=do not print";
+        let error = check_dotenv(dotenvy::Error::LineParse(secret.to_owned(), 3)).unwrap_err();
+        assert!(!error.to_string().contains("print"), "{error}");
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert!(check_dotenv(dotenvy::Error::Io(kind.into())).is_ok());
+        }
+        assert!(check_dotenv(dotenvy::Error::Io(io::ErrorKind::InvalidData.into())).is_err());
     }
 
     #[test]
