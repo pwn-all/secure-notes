@@ -283,7 +283,7 @@ function sanitizeLangMap(value) {
 }
 
 async function fetchLangFile(code) {
-  const res = await fetch('langs/' + encodeURIComponent(code) + '.json', { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
+  const res = await fetch('langs/' + encodeURIComponent(code) + '.json', { cache: 'no-cache', credentials: 'omit', referrerPolicy: 'no-referrer' });
   return res.ok ? sanitizeLangMap(await res.json()) : {};
 }
 
@@ -975,6 +975,7 @@ async function getPowInit(scope) {
 
   const base = apiBase();
   const version = powContextVersion;
+  const startedAt = Date.now();
   const request = (async () => {
     const { response, body } = await fetchJson(
       apiEndpoint('/api/v1/init?scope=' + encodeURIComponent(scope), base),
@@ -994,11 +995,12 @@ async function getPowInit(scope) {
     if (typeof challenge !== 'string' || !CHALLENGE_RE.test(challenge)) {
       throw new Error('invalid challenge format');
     }
-    const expiresAt = body.pow.expires_at;
-    const nowSec = Date.now() / 1000;
-    if (!Number.isInteger(expiresAt) || expiresAt <= nowSec || expiresAt > nowSec + 86400) {
+    // Only the lifetime is taken from the server, so a wrong local clock changes nothing.
+    const lifetime = body.pow.expires_at - body.server_time;
+    if (!Number.isInteger(body.pow.expires_at) || !(lifetime > 0 && lifetime <= 86400)) {
       throw new Error('invalid expires_at');
     }
+    const expiresAt = startedAt / 1000 + lifetime;
     const blobLimit = scope === 'create'
       ? applyServerLimits(body.limits)
       : validateBlobLimit(body.limits?.max_blob_bytes);

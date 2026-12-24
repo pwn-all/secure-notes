@@ -156,7 +156,7 @@ function frontend({ languages = ['en'], fetchImpl, href = 'https://notes.example
         solvePoW = async () => 'test-nonce';
       },
       mockFetchJson: fn => { fetchJson = fn; },
-      pingApi, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
+      pingApi, getPowInit, updateServerInfo, renderNote, burnNote, renderFaq, renderGate, renderLinkReply, addMessage, loadLang, detectLang,
       parseCommand, validatePowScheme, applyServerLimits, addFiles, cleanFileName, decodeNotePlaintext, t,
       limits: () => ({ maxPlaintextBytes, maxBlobBytes, maxFileBytes }),
       attachmentCount: () => attachments.length,
@@ -274,6 +274,21 @@ test('only bounded Argon2id proof-of-work parameters are accepted (no legacy fal
   assert.throws(() => api.validatePowScheme({ ...POW, params: { ...POW.params, tag_bytes: 16 } }), /unsupported/);
   const source = readFileSync('website/app.js', 'utf8') + readFileSync('website/pow-worker.js', 'utf8');
   assert.doesNotMatch(source, /sha256-leading-zero-bits/);
+});
+
+test('a challenge lives as long as the server says, whatever the local clock shows', async () => {
+  for (const skew of [-7200, 0, 7200]) {
+    const { api } = frontend();
+    api.setApiPubKey(fixture.pubkey);
+    const server = Math.floor(Date.now() / 1000) + skew;
+    const init = lifetime => async () => ({ response: { ok: true }, body: { ok: true, server_time: server,
+      pow: { ...POW, challenge: 'A'.repeat(32), expires_at: server + lifetime }, limits: { max_plaintext_bytes: 32768, max_blob_bytes: 49152 } } });
+    api.mockFetchJson(init(150));
+    const left = (await api.getPowInit('create')).expiresAt - Date.now() / 1000;
+    assert.ok(left > 145 && left <= 150, `skew ${skew}: ${left} s left`);
+    api.mockFetchJson(init(0));
+    await assert.rejects(api.getPowInit('view'), /invalid expires_at/);
+  }
 });
 
 test('slash commands are recognised only for known names', () => {
@@ -755,9 +770,9 @@ function serviceWorker(base, { offline = false } = {}) {
   async function install() {
     let done; events.install({ waitUntil: promise => { done = promise; } }); await done;
   }
-  async function request(url, mode = 'no-cors') {
+  async function request(url, mode = 'no-cors', cache = 'default') {
     const waits = []; let result;
-    events.fetch({ request: { url, method: 'GET', mode },
+    events.fetch({ request: { url, method: 'GET', mode, cache },
       respondWith: promise => { result = promise; }, waitUntil: promise => waits.push(promise) });
     const response = await result; await Promise.all(waits);
     return response;
@@ -786,7 +801,9 @@ for (const base of DEPLOYMENTS) {
     }
     assert.deepEqual([...sw.cached.keys()], [base], 'API calls, unknown paths and other directories are never cached');
 
-    await sw.request(base + 'langs/ru.json');
+    // The page asks for them exactly like this; "no-store" would bypass the worker.
+    const mode = /fetch\('langs\/'.*cache: '([a-z-]+)'/.exec(readFileSync('website/app.js', 'utf8'))[1];
+    await sw.request(base + 'langs/ru.json', 'cors', mode);
     assert.ok(sw.cached.has(base + 'langs/ru.json'), 'language files are cached under the page directory');
   });
 
